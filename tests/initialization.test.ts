@@ -11,7 +11,9 @@ import {
   getSelectedInitializationItemCount,
   isRegularTopLevelItem,
   shouldProcessStoredState,
+  startInitialization,
 } from "../src/modules/initialization";
+import { tryStartClassification } from "../src/modules/classificationTask";
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -113,6 +115,47 @@ describe("CCF/CAS initialization planning", () => {
     }
   });
 
+  it("reports library and selection read failures without recording a completed run", async (t) => {
+    const failToRead = () => { throw new Error("数据库读取失败"); };
+    const save = t.mock.fn();
+    const originalZotero = (globalThis as any).Zotero;
+    (globalThis as any).Zotero = {
+      Libraries: { userLibraryID: 1 },
+      Items: { getAll: failToRead },
+      Prefs: { get: () => undefined, set: save },
+      getActiveZoteroPane: () => ({ getSelectedItems: failToRead }),
+    };
+    try {
+      for (const [scope, message] of [
+        ["user-library", "无法读取我的文库"],
+        ["selected-items", "无法读取所选文献"],
+      ] as const) {
+        await assert.rejects(collectInitializationItems(scope), new RegExp(message));
+        await startInitialization({ scope, mode: "incremental", includeCCF: true, includeCAS: false });
+        assert.equal(getInitializationProgress().status, "error");
+        assert.match(getInitializationProgress().detail, new RegExp(message + "：数据库读取失败"));
+      }
+      assert.equal(save.mock.callCount(), 0);
+    } finally {
+      (globalThis as any).Zotero = originalZotero;
+    }
+  });
+
+  it("does not start initialization while an explicit refresh owns the classification task", async () => {
+    const release = tryStartClassification();
+    assert.ok(release);
+    try {
+      await assert.rejects(startInitialization({
+        scope: "user-library",
+        mode: "incremental",
+        includeCCF: true,
+        includeCAS: false,
+      }), /已有识别任务正在运行/);
+    } finally {
+      release();
+    }
+  });
+
   it("does not overwrite manual or ignored states in force mode", () => {
     assert.equal(shouldProcessStoredState(undefined, "incremental"), true);
     assert.equal(shouldProcessStoredState({ source: "auto" }, "incremental"), false);
@@ -164,8 +207,9 @@ describe("CCF/CAS initialization planning", () => {
     });
 
     const snapshot = getInitializationProgress();
+    const matched = snapshot.summary.ccf.matched;
     snapshot.summary.ccf.matched = 99;
-    assert.equal(getInitializationProgress().summary.ccf.matched, 0);
+    assert.equal(getInitializationProgress().summary.ccf.matched, matched);
   });
 
   it("keeps initialization progress in the plugin runtime", () => {

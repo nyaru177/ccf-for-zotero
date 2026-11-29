@@ -1,4 +1,7 @@
 import { JournalIdentityCandidate } from "./casTypes";
+import { getPreprintPlatform } from "./venueResolver";
+
+const journalItemTypes = new Set(["journalArticle"]);
 
 const journalIdentityFields = [
   "publicationTitle",
@@ -23,7 +26,7 @@ export function normalizeISSN(value: string): string | undefined {
 }
 
 export function extractISSNs(value: string): string[] {
-  const candidates = value.match(/[0-9]{4}[-\s]?[0-9]{3}[0-9Xx]/g) || [];
+  const candidates = value.match(/(?<![A-Za-z0-9])[0-9]{4}[- \t]?[0-9]{3}[0-9Xx](?![A-Za-z0-9])/g) || [];
   return [
     ...new Set(
       candidates
@@ -31,6 +34,32 @@ export function extractISSNs(value: string): string[] {
         .filter((candidate): candidate is string => Boolean(candidate)),
     ),
   ];
+}
+
+function getExtraISSNs(extra: string): string[] {
+  const values = extra.matchAll(/^[ \t]*(?:[ep]-?)?issn[ \t]*[:=][ \t]*(.+)$/gim);
+  return [...new Set([...values].flatMap((match) => extractISSNs(match[1])))];
+}
+
+export function isCASApplicableItem(item: Zotero.Item): boolean {
+  if (!journalItemTypes.has(item.itemType || "")) return false;
+  if (!getPreprintPlatform(getField(item, "publicationTitle"))) return true;
+
+  const abbreviation = getField(item, "journalAbbreviation");
+  return Boolean(
+    (abbreviation && !getPreprintPlatform(abbreviation)) ||
+    extractISSNs(getField(item, "ISSN")).length ||
+    getExtraISSNs(getField(item, "extra")).length,
+  );
+}
+
+export function normalizeExactJournalTitle(value: string): string {
+  return value
+    .normalize("NFC")
+    .replace(/&/g, " and ")
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, " ")
+    .trim()
+    .toLowerCase();
 }
 
 export function normalizeJournalTitle(value: string): string {
@@ -70,11 +99,17 @@ export function resolveJournalIdentityCandidates(
   const issn = getField(item, "ISSN");
   const extra = getField(item, "extra");
 
-  for (const value of extractISSNs(`${issn}\n${extra}`)) {
+  const fieldISSNs = extractISSNs(issn);
+  for (const value of fieldISSNs) {
     candidates.push({ field: "ISSN", value, kind: "issn" });
   }
+  for (const value of getExtraISSNs(extra)) {
+    if (!fieldISSNs.includes(value)) {
+      candidates.push({ field: "extra", value, kind: "issn" });
+    }
+  }
 
-  if (publicationTitle) {
+  if (publicationTitle && !getPreprintPlatform(publicationTitle)) {
     candidates.push({
       field: "publicationTitle",
       value: publicationTitle,
@@ -82,7 +117,7 @@ export function resolveJournalIdentityCandidates(
     });
   }
 
-  if (journalAbbreviation) {
+  if (journalAbbreviation && !getPreprintPlatform(journalAbbreviation)) {
     candidates.push({
       field: "journalAbbreviation",
       value: journalAbbreviation,

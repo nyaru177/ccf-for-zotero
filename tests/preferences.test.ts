@@ -4,14 +4,92 @@ import { dirname, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  attachInitializationPreferences,
   getInitializationScopeLabel,
   normalizeInitializationScope,
   resolveInitializationPreferencesAPI,
   getPreferencePaneOptions,
   PREFERENCE_PANE_ID,
+  type InitializationPreferencesAPI,
 } from "../src/modules/preferences";
+import { emptyInitializationProgress, type InitializationScope } from "../src/modules/initialization";
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
+class Control extends EventTarget {
+  readonly attributes = new Map<string, string>();
+  value = "";
+  checked = true;
+  writes = 0;
+  private text = "";
+
+  get textContent() { return this.text; }
+  set textContent(text: string) { this.text = text; this.writes++; }
+  getAttribute(name: string) { return this.attributes.get(name) ?? null; }
+  setAttribute(name: string, value: string) { this.attributes.set(name, value); this.writes++; }
+  removeAttribute(name: string) { this.attributes.delete(name); this.writes++; }
+}
+
+function makePane(lastScope?: InitializationScope) {
+  const controls = new Map<string, Control>();
+  const control = (id: string) => {
+    let element = controls.get(id);
+    if (!element) {
+      element = new Control();
+      controls.set(id, element);
+    }
+    return element;
+  };
+  const pane = new EventTarget();
+  const state = { hidden: false, selected: 0, progress: emptyInitializationProgress() };
+  const root = Object.assign(new EventTarget(), {
+    closest: (selector: string) => selector === ".pane-container" || state.hidden ? pane : null,
+    querySelector: (selector: string) => control(selector.slice(1)),
+  });
+  let timerID = 0;
+  const timers = new Map<number, { tick: () => void; ms: number }>();
+  const win = Object.assign(new EventTarget(), {
+    setInterval(tick: () => void, ms: number) {
+      timers.set(++timerID, { tick, ms });
+      return timerID;
+    },
+    clearInterval: (id: number) => timers.delete(id),
+  });
+  const calls = { start: 0, cancel: 0, clear: 0, stats: 0 };
+  let settings = { autoClassifyNewItems: false, startupWarmupEnabled: true };
+  const api: InitializationPreferencesAPI = {
+    getInitializationState: () => ({ version: 1, hasSeenWizard: false, lastScope }),
+    getInitializationProgress: () => state.progress,
+    isInitializationRunning: () => ["running", "cancelling"].includes(state.progress.status),
+    async startInitialization() { calls.start++; return "completed"; },
+    cancelInitialization() { calls.cancel++; return true; },
+    getSelectedInitializationItemCount: () => state.selected,
+    getPluginSettings: () => settings,
+    updatePluginSettings: (patch) => (settings = { ...settings, ...patch }),
+    getCacheStatistics() {
+      calls.stats++;
+      return { ccf: { total: 1, manual: 1, auto: 0 }, cas: { total: 2, manual: 1, auto: 1 } };
+    },
+    clearAutoCaches() { calls.clear++; return { ccfCleared: 0, casCleared: 1 }; },
+    getCatalogInfo: () => ({
+      ccf: { version: "ccf-fixture", venueCount: 10 },
+      cas: { version: "cas-fixture", statusText: "快照" },
+    }),
+    openPreferences: () => null,
+  };
+  control("ccf-init-scope").value = "current-collection";
+  control("ccf-init-mode").value = "incremental";
+  const cleanup = attachInitializationPreferences(
+    win as unknown as Window,
+    root as unknown as Element,
+    api,
+  );
+  return {
+    root, pane, control, state, calls, api, cleanup, timers,
+    poll: () => { for (const timer of [...timers.values()]) timer.tick(); },
+    writes: () => Array.from(controls.values()).reduce((sum, element) => sum + element.writes, 0),
+  };
+}
 
 describe("CCF/CAS initialization preference pane", () => {
   it("builds a stable Zotero 10 preference pane option", () => {
@@ -196,5 +274,102 @@ describe("CCF/CAS initialization preference pane", () => {
       "utf8",
     );
     assert.match(markup, /id="ccf-init-selected-items-option"/);
+  });
+
+  it("renders determinate progress when idle or finished with zero items", () => {
+    const pane = makePane();
+    const overall = pane.control("ccf-init-overall-progress");
+    const stage = pane.control("ccf-init-stage-progress");
+    assert.equal(pane.control("ccf-init-status").textContent, "尚未运行批量任务");
+    assert.equal(pane.control("ccf-init-overall-value").textContent, "空闲");
+    for (const progress of [overall, stage]) {
+      assert.equal(progress.getAttribute("hidden"), "hidden");
+      assert.equal(progress.getAttribute("value"), "0");
+    }
+    pane.state.progress.status = "running";
+    pane.poll();
+    assert.equal(overall.getAttribute("hidden"), null);
+    assert.equal(overall.getAttribute("value"), null);
+    assert.equal(stage.getAttribute("value"), null);
+    assert.equal([...pane.timers.values()][0]?.ms, 250);
+
+    pane.state.progress.status = "completed";
+    pane.poll();
+    assert.equal(overall.getAttribute("value"), "1");
+    assert.equal(overall.getAttribute("max"), "1");
+    assert.equal(pane.control("ccf-init-overall-value").textContent, "0/0 (100%)");
+    assert.ok([...pane.timers.values()][0].ms > 250);
+    pane.cleanup();
+  });
+
+  it("only falls back from a remembered empty selection on first show and validates the current choice", async () => {
+    const pane = makePane("selected-items");
+    const scope = pane.control("ccf-init-scope");
+    const start = pane.control("ccf-init-start");
+    assert.equal(scope.value, "current-collection");
+    scope.value = "selected-items";
+    pane.poll();
+    pane.root.dispatchEvent(new Event("showing"));
+    assert.equal(scope.value, "selected-items");
+    start.dispatchEvent(new Event("click"));
+    assert.equal(pane.calls.start, 0);
+    assert.match(pane.control("ccf-init-validation").textContent, /未选中普通条目/);
+
+    pane.state.selected = 2;
+    pane.poll();
+    assert.equal(pane.control("ccf-init-selected-items-option").textContent, "主窗口当前选中的文献（2）");
+    start.dispatchEvent(new Event("command"));
+    start.dispatchEvent(new Event("click"));
+    const cancel = pane.control("ccf-init-cancel");
+    cancel.dispatchEvent(new Event("command"));
+    cancel.dispatchEvent(new Event("click"));
+    assert.equal(pane.calls.start, 1);
+    assert.equal(pane.calls.cancel, 1);
+    pane.cleanup();
+    await Promise.resolve();
+  });
+
+  it("pauses when hidden, avoids unchanged DOM writes, and syncs on showing", () => {
+    const pane = makePane();
+    const writes = pane.writes();
+    pane.poll();
+    assert.equal(pane.writes(), writes);
+    pane.state.hidden = true;
+    pane.state.selected = 6;
+    pane.poll();
+    assert.equal(pane.writes(), writes);
+    assert.equal(pane.timers.size, 0);
+
+    pane.state.hidden = false;
+    pane.pane.dispatchEvent(new Event("showing"));
+    assert.match(pane.control("ccf-init-selected-items-option").textContent, /（6）/);
+    assert.equal(pane.timers.size, 1);
+    pane.root.dispatchEvent(new Event("unload"));
+    assert.equal(pane.timers.size, 0);
+    pane.pane.dispatchEvent(new Event("showing"));
+    assert.equal(pane.timers.size, 0);
+  });
+
+  it("reads and saves checkboxes and refreshes cache information on click", () => {
+    const pane = makePane();
+    const auto = pane.control("ccf-pref-auto-classify");
+    assert.equal(auto.checked, false);
+    auto.checked = true;
+    auto.dispatchEvent(new Event("change"));
+    assert.equal(pane.api.getPluginSettings().autoClassifyNewItems, true);
+    assert.match(pane.control("ccf-cache-stats").textContent, /CAS 共 2 条/);
+    assert.match(pane.control("ccf-catalog-info").textContent, /cas-fixture/);
+    const refresh = pane.control("ccf-cache-refresh");
+    const clear = pane.control("ccf-cache-clear-auto");
+    refresh.dispatchEvent(new Event("command"));
+    clear.dispatchEvent(new Event("command"));
+    assert.equal(pane.calls.stats, 1);
+    assert.equal(pane.calls.clear, 0);
+    refresh.dispatchEvent(new Event("click"));
+    clear.dispatchEvent(new Event("click"));
+    assert.equal(pane.calls.stats, 3);
+    assert.equal(pane.calls.clear, 1);
+    assert.match(pane.control("ccf-cache-action-status").textContent, /CAS 1 条/);
+    pane.cleanup();
   });
 });

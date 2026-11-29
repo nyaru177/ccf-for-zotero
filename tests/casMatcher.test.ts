@@ -1,25 +1,33 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import {
   ensureCASCatalog,
   getCASCatalog,
   getCASCatalogStatusText,
+  getCASCatalogVersion,
+  getCASIndex,
   hasBundledCASSnapshot,
 } from "../src/modules/casCatalog";
 import {
   formatCASColumnDataForState,
+  registerCASColumn,
   unpackCASColumnData,
 } from "../src/modules/casColumn";
+import { formatCASItemDiagnostics } from "../src/modules/casDiagnostics";
+import { registerCCFColumn } from "../src/modules/column";
 import {
   casJournalToManualResult,
   getCASMajorCategories,
   getCASMinorCategories,
+  openManualCASJournalSelector,
   searchCASJournalOptions,
 } from "../src/modules/casManualSelector";
 import { buildCASIndex, matchCASItem } from "../src/modules/casMatcher";
 import {
+  filterCASItemsByDisplayStatus,
   getCASColumnDisplayState,
   getCASDisplayState,
+  refreshCASItems,
 } from "../src/modules/casService";
 import "../src/modules/casCatalogData";
 import { CASCatalog, CASItemState } from "../src/modules/casTypes";
@@ -35,7 +43,10 @@ import {
   getJournalInputFingerprint,
   normalizeISSN,
   normalizeJournalTitle,
+  resolveJournalIdentityCandidates,
 } from "../src/modules/journalIdentity";
+import { clearStorageMemoryCache } from "../src/modules/storage";
+import { testManualSelectorDialog } from "./manualSelectorDialogMock";
 
 function makeItem(
   fields: Record<string, string>,
@@ -92,6 +103,22 @@ const fixtureCatalog: CASCatalog = {
 describe("CAS journal matcher", () => {
   const index = buildCASIndex(fixtureCatalog);
 
+  function mockPrefs(t: TestContext) {
+    const globals = globalThis as any;
+    const originalZotero = globals.Zotero;
+    const prefs = new Map<string, string>();
+    const set = t.mock.fn((key: string, value: string) => prefs.set(key, value));
+    globals.Zotero = { Prefs: { get: (key: string) => prefs.get(key), set } };
+    clearCASStorageMemoryCache();
+    clearStorageMemoryCache();
+    t.after(() => {
+      clearCASStorageMemoryCache();
+      clearStorageMemoryCache();
+      globals.Zotero = originalZotero;
+    });
+    return set;
+  }
+
   it("normalizes ISSN and journal titles", () => {
     assert.equal(normalizeISSN("2045-2322"), "20452322");
     assert.equal(normalizeISSN("2045 2322"), "20452322");
@@ -136,6 +163,75 @@ describe("CAS journal matcher", () => {
     assert.equal(byTitle.journalKey, "computer-science-review");
     assert.equal(byAbbr.status, "matched");
     assert.equal(byAbbr.journalKey, "computer-science-review");
+    const normalized = matchCASItem(
+      makeItem({ publicationTitle: "The Journal of Computer Science Review" }),
+      index,
+    );
+    assert.equal(normalized.journalKey, "computer-science-review");
+  });
+
+  it("disambiguates shared ISSNs and exact titles using independent journal evidence", () => {
+    const first = { ...fixtureCatalog.journals[0], title: "Shared Journal" };
+    const second = { ...fixtureCatalog.journals[1], title: "Shared Journal", issn: first.issn };
+    for (const journals of [[first, second], [second, first]]) {
+      const ambiguousIndex = buildCASIndex({ ...fixtureCatalog, journals });
+      const evidence: Record<string, string>[] = [
+        { ISSN: "2045-2322" },
+        { publicationTitle: "Shared Journal" },
+      ];
+      for (const fields of evidence) {
+        const ambiguous = matchCASItem(makeItem(fields), ambiguousIndex);
+        assert.equal(ambiguous.status, "not-listed");
+        assert.match(ambiguous.matchMethod || "", /无法唯一确认/);
+        const resolved = matchCASItem(
+          makeItem({ ...fields, journalAbbreviation: "Comput. Sci. Rev." }),
+          ambiguousIndex,
+        );
+        assert.equal(resolved.journalKey, second.key);
+      }
+      assert.equal(matchCASItem(
+        makeItem({ publicationTitle: "Shared Journal", ISSN: "2045-2322; 1876-7745" }),
+        ambiguousIndex,
+      ).journalKey, second.key);
+    }
+  });
+
+  it("keeps exact names distinct at normalized-title collisions in the bundled catalog", async () => {
+    await ensureCASCatalog();
+    const catalogIndex = getCASIndex();
+    for (const [publicationTitle, key] of [
+      ["AGRICULTURAL ECONOMICS", "agricultural-economics"],
+      ["JOURNAL OF AGRICULTURAL ECONOMICS", "journal-of-agricultural-economics"],
+      ["ACCOUNTING REVIEW", "accounting-review"],
+      ["Journal of Accounting Review", "journal-of-accounting-review"],
+      ["Scientific Reports", "scientific-reports"],
+    ]) {
+      assert.equal(matchCASItem(makeItem({ publicationTitle }), catalogIndex).journalKey, key);
+    }
+    for (const publicationTitle of ["The Journal of Agricultural Economics", "The Journal of Accounting Review"]) {
+      const ambiguous = matchCASItem(makeItem({ publicationTitle }), catalogIndex);
+      assert.equal(ambiguous.status, "not-listed");
+      assert.match(ambiguous.matchMethod || "", /无法唯一确认/);
+    }
+  });
+
+  it("extracts ISSNs only from dedicated fields and labeled Extra lines", async () => {
+    assert.deepEqual(extractISSNs("1200280836 ABC00280836 1234\n567X"), []);
+    await ensureCASCatalog();
+    const catalogIndex = getCASIndex();
+    const mislabeled = makeItem({ extra: "Reference ID: 00280836\nPMID: 12345678" });
+    assert.deepEqual(resolveJournalIdentityCandidates(mislabeled), []);
+    assert.equal(matchCASItem(mislabeled, catalogIndex).status, "unknown");
+    for (const label of ["ISSN", "eISSN", "p-ISSN"]) {
+      const result = matchCASItem(makeItem({
+        extra: `Reference ID: 20452322\n${label} = 0028-0836`,
+      }), catalogIndex);
+      assert.equal(result.journalKey, "nature");
+      assert.equal(result.matchedField, "extra");
+    }
+    // The current snapshot contains a handful of exceptions to the checksum.
+    const bundledException = matchCASItem(makeItem({ ISSN: "0030-211X" }), catalogIndex);
+    assert.equal(bundledException.journalKey, "radical-philosophy");
   });
 
   it("returns CAS None when a journal is identifiable but absent from the snapshot", () => {
@@ -162,6 +258,83 @@ describe("CAS journal matcher", () => {
     assert.equal(result.status, "not-applicable");
   });
 
+  it("puts applicability ahead of old CAS cache entries in display and pending selection", async (t) => {
+    mockPrefs(t);
+    const version = getCASCatalogVersion();
+    const conference = makeItem({ proceedingsTitle: "ACL" }, "conferencePaper", 1510);
+    const importedArxiv = makeItem(
+      { publicationTitle: "arXiv preprint arXiv:1234.56789", extra: "Reference ID: 00280836" },
+      "journalArticle",
+      1511,
+    );
+    const bioRxiv = makeItem({ publicationTitle: "bioRxiv" }, "journalArticle", 1512);
+    const preprint = makeItem({ repository: "bioRxiv" }, "preprint", 1513);
+    const journal = makeItem({ publicationTitle: "Scientific Reports" }, "journalArticle", 1514);
+    const applicable = makeItem({ publicationTitle: "arXiv", ISSN: "2045-2322" }, "journalArticle", 1515);
+    const excluded = [conference, importedArxiv, bioRxiv, preprint];
+    saveManualCASMatches(excluded, {
+      status: "matched", source: "manual", journalTitle: "Old assignment",
+    }, version);
+    for (const item of excluded) {
+      assert.equal(getCASDisplayState(item).status, "not-applicable");
+      assert.equal(getCASColumnDisplayState(item).status, "not-applicable");
+      assert.equal(matchCASItem(item, index).status, "not-applicable");
+    }
+    const filtered = await filterCASItemsByDisplayStatus(
+      [...excluded, journal], ["unknown", "not-listed"],
+    );
+    assert.deepEqual(filtered.items, [journal]);
+    assert.equal(getCASDisplayState(applicable).journalKey, "scientific-reports");
+  });
+
+  it("keeps both columns blank for nonregular items and handles minimal test items", async (t) => {
+    mockPrefs(t);
+    const providers: Array<(item: Zotero.Item) => string> = [];
+    (globalThis as any).Zotero.ItemTreeManager = {
+      async registerColumns(column: { dataProvider: (item: Zotero.Item) => string }) {
+        providers.push(column.dataProvider);
+      },
+    };
+    await registerCCFColumn();
+    await registerCASColumn();
+    const item = makeItem({});
+    for (const provide of providers) {
+      for (const methods of [
+        { isRegularItem: () => false, isAttachment: () => false, isNote: () => false },
+        { isRegularItem: () => true, isAttachment: () => true },
+        { isNote: () => true },
+      ]) {
+        assert.equal(provide({ ...item, ...methods } as Zotero.Item), "");
+      }
+      assert.notEqual(provide(item), "");
+    }
+  });
+
+  it("shows old CAS cache metadata, current column display, and the recomputed match", async (t) => {
+    const writes = mockPrefs(t);
+    await ensureCASCatalog();
+    const item = makeItem({ publicationTitle: "Scientific Reports" });
+    saveManualCASMatches([item], {
+      status: "not-listed", source: "manual", venueText: "Manual title",
+    }, "previous-catalog");
+    const writeCount = writes.mock.callCount();
+    const output = formatCASItemDiagnostics(item);
+    assert.match(output, /当前缓存状态：CAS None \| Manual title（not-listed，来源 manual，目录版本 previous-catalog/);
+    assert.match(output, /当前列显示：CAS None \| Manual title/);
+    assert.match(output, /即时重算（来源 auto，目录版本 CAS-2025-showjcr/);
+    assert.match(output, /结果：CAS \d区 \| Scientific Reports/i);
+    assert.match(output, /当前列显示与即时重算结果不一致/);
+    assert.equal(writes.mock.callCount(), writeCount);
+
+    const conference = makeItem({ proceedingsTitle: "ACL" }, "conferencePaper", 1520);
+    ignoreCASItems([conference]);
+    const stale = formatCASItemDiagnostics(conference);
+    assert.match(stale, /当前缓存状态：空白（ignored，来源 manual/);
+    assert.match(stale, /当前列显示：N\/A/);
+    assert.match(stale, /结果：N\/A/);
+    assert.doesNotMatch(stale, /当前列显示与即时重算结果不一致/);
+  });
+
   it("changes the journal input fingerprint when identity fields change", () => {
     const first = getJournalInputFingerprint(
       makeItem({ publicationTitle: "Scientific Reports" }),
@@ -179,6 +352,7 @@ describe("CAS journal matcher", () => {
     (globalThis as any).Zotero = {
       Prefs: {
         get(key: string) {
+          if (key === "extensions.ccf-for-zotero.casState.manifest") return undefined;
           assert.equal(key, "extensions.ccf-for-zotero.casState");
           return rawStore;
         },
@@ -201,6 +375,41 @@ describe("CAS journal matcher", () => {
       assert.equal(stored?.journalKey, "scientific-reports");
       assert.equal(setCalls.at(-1)?.key, "extensions.ccf-for-zotero.casState");
       assert.doesNotMatch(rawStore, /itemState/);
+    } finally {
+      clearCASStorageMemoryCache();
+      (globalThis as any).Zotero = originalZotero;
+    }
+  });
+
+  it("preserves manual CAS matches and ignored items during batch refresh", async (t) => {
+    const prefs = new Map<string, string>();
+    const set = t.mock.fn((key: string, value: string) => prefs.set(key, value));
+    const originalZotero = (globalThis as any).Zotero;
+    (globalThis as any).Zotero = {
+      Prefs: { get: (key: string) => prefs.get(key), set },
+    };
+    clearCASStorageMemoryCache();
+    try {
+      const version = getCASCatalogVersion();
+      const manual = makeItem({ ISSN: "2045-2322" }, "journalArticle", 1210);
+      const ignored = makeItem({ ISSN: "2045-2322" }, "journalArticle", 1211);
+      saveManualCASMatches([manual], {
+        status: "matched",
+        source: "manual",
+        journalTitle: "Manual choice",
+      }, version);
+      ignoreCASItems([ignored]);
+      const writes = set.mock.callCount();
+      const protectedResult = await refreshCASItems([manual, ignored]);
+      assert.equal(protectedResult.cancelled, false);
+      assert.deepEqual(protectedResult.entries, []);
+      assert.equal(set.mock.callCount(), writes);
+      assert.equal(getStoredCASState(manual, version)?.journalTitle, "Manual choice");
+      assert.equal(getStoredCASState(ignored, version)?.status, "ignored");
+
+      await refreshCASItems([manual, ignored], { preserveManual: false });
+      assert.equal(getStoredCASState(manual, version)?.journalTitle, "Scientific Reports");
+      assert.equal(getStoredCASState(ignored, version)?.source, "auto");
     } finally {
       clearCASStorageMemoryCache();
       (globalThis as any).Zotero = originalZotero;
@@ -324,8 +533,8 @@ describe("CAS journal matcher", () => {
     assert.match(pendingData.sortKey, /^950\|/);
   });
 
-  it("keeps uncached CAS column reads free of journal-field scanning", () => {
-    let fieldReads = 0;
+  it("only checks the publication title on uncached CAS column reads for ordinary journals", () => {
+    const fieldReads: string[] = [];
     let setCalls = 0;
     const originalZotero = (globalThis as any).Zotero;
     (globalThis as any).Zotero = {
@@ -345,15 +554,15 @@ describe("CAS journal matcher", () => {
         libraryID: 1,
         id: 1303,
         itemType: "journalArticle",
-        getField() {
-          fieldReads += 1;
+        getField(field: string) {
+          fieldReads.push(field);
           return "Information Processing & Management";
         },
       } as unknown as Zotero.Item;
 
       const state = getCASColumnDisplayState(item);
       assert.equal(state.status, "unknown");
-      assert.equal(fieldReads, 0);
+      assert.deepEqual(fieldReads, ["publicationTitle"]);
       assert.equal(setCalls, 0);
     } finally {
       clearCASStorageMemoryCache();
@@ -373,6 +582,10 @@ describe("CAS journal matcher", () => {
     assert.equal(
       searchCASJournalOptions("CSR", {}, 5, fixtureCatalog)[0]?.journal.key,
       "computer-science-review",
+    );
+    assert.equal(
+      searchCASJournalOptions("Scientific Reports", {}, 5, fixtureCatalog)[0]?.journal.key,
+      "scientific-reports",
     );
     assert.equal(
       searchCASJournalOptions(
@@ -400,6 +613,42 @@ describe("CAS journal matcher", () => {
       "MULTIDISCIPLINARY SCIENCES",
     ]);
   });
+
+  testManualSelectorDialog({
+    prefix: "cas",
+    open: openManualCASJournalSelector,
+    missingQuery: "IACR Communications in Cryptology",
+    broadQuery: "machine",
+    exactQuery: "2045-2322",
+    exactTitle: "Scientific Reports",
+    title: (journal) => journal.title,
+    filterCount: 4,
+  });
+
+  it("requires search evidence across the complete 21,772-journal CAS snapshot", async () => {
+    const catalog = await ensureCASCatalog();
+    assert.equal(catalog.journals.length, 21_772);
+    const academicMedicine = catalog.journals.find((journal) => journal.key === "academic-medicine");
+    assert.equal(academicMedicine?.isTop, true);
+    assert.equal(academicMedicine?.majorPlacements[0]?.zone, 1);
+    for (const query of [
+      "Transactions on Machine Learning Research",
+      "TMLR",
+      "IACR Communications in Cryptology",
+      "definitely-nonexistent-venue",
+      "no-such-journal-xyz",
+    ]) {
+      assert.deepEqual(searchCASJournalOptions(query), [], query);
+      assert.deepEqual(searchCASJournalOptions(query, { zone: 1, flag: "top" }), [], query);
+    }
+    for (const query of ["2045-2322", "Scientific Reports"]) {
+      const [first] = searchCASJournalOptions(query);
+      assert.equal(first?.journal.key, "scientific-reports");
+      assert.equal(first?.exactMatch, true);
+    }
+    assert.equal(searchCASJournalOptions("Academic Medicine")[0]?.journal, academicMedicine);
+  });
+
 
   it("converts a CAS journal into a manual match result", () => {
     const result = casJournalToManualResult(fixtureCatalog.journals[1]);

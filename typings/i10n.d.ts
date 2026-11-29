@@ -3,10 +3,24 @@
 /* eslint-disable */
 // @ts-nocheck
 export type FluentMessageId =
+  | 'menu-cancel-initialization-label'
   | 'menu-cancel-refresh-label'
+  | 'menu-cancel-warmup-label'
+  | 'menu-cas-label'
+  | 'menu-cas-manual-label'
+  | 'menu-cas-mark-none-label'
+  | 'menu-ccf-browse-label'
+  | 'menu-ccf-label'
+  | 'menu-ccf-manual-label'
+  | 'menu-clear-refresh-label'
+  | 'menu-diagnostics-label'
   | 'menu-ignore-label'
-  | 'menu-manual-label'
+  | 'menu-refresh-both-label'
+  | 'menu-refresh-cas-pending-label'
+  | 'menu-refresh-ccf-pending-label'
   | 'menu-refresh-label'
-  | 'menu-refresh-unknown-none-label'
+  | 'menu-refresh-pending-label'
   | 'menu-restore-label'
-  | 'menu-root-label';
+  | 'menu-root-label'
+  | 'menu-settings-label'
+  | 'menu-task-controls-label';

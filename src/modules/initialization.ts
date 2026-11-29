@@ -10,6 +10,8 @@ import { getStoredState } from "./storage";
 import { MatchResult } from "./types";
 import { refreshItemsRank } from "./rankService";
 import { softRefreshItemsView } from "./viewRefresh";
+import { stopBackgroundWarmup } from "./backgroundWarmup";
+import { tryStartClassification } from "./classificationTask";
 
 export type InitializationScope =
   | "current-collection"
@@ -90,6 +92,10 @@ let nextInitializationJobID = 1;
 
 function log(message: string, error?: unknown) {
   if (typeof ztoolkit !== "undefined") ztoolkit.log(message, error);
+}
+
+function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function emptyInitializationState(): InitializationState {
@@ -239,15 +245,17 @@ export async function collectInitializationItems(
 
   if (scope === "selected-items") {
     try {
+      if (!pane?.getSelectedItems) throw new Error("无法访问 Zotero 主窗口。");
       await addItemsWithProgress(
         items,
         seen,
-        pane?.getSelectedItems?.() || [],
+        pane.getSelectedItems(),
         win,
         options,
       );
     } catch (error) {
       log("Could not collect selected Zotero items", error);
+      throw new Error("无法读取所选文献：" + describeError(error), { cause: error });
     }
     return items;
   }
@@ -277,6 +285,7 @@ export async function collectInitializationItems(
     await addItemsWithProgress(items, seen, values, win, options);
   } catch (error) {
     log("Could not collect all items from My Library", error);
+    throw new Error("无法读取我的文库：" + describeError(error), { cause: error });
   }
   return items;
 }
@@ -509,9 +518,10 @@ function validateInitializationConfig(config: InitializationConfig) {
 }
 
 async function runInitialization(
-  win: Window | undefined,
+  contextWindow: Window | undefined,
   config: InitializationConfig,
   job: InitializationJob,
+  release: () => void,
 ): Promise<InitializationOutcome> {
   const summary = newSummary();
   const selectedProjects = [
@@ -525,6 +535,7 @@ async function runInitialization(
   let overallTotal = 0;
 
   const finish = (outcome: InitializationOutcome): InitializationOutcome => {
+    if (job.generation !== initializationGeneration) return outcome;
     softRefreshItemsView([...ccfItems, ...casItems]);
     const state = getInitializationState();
     saveInitializationState({
@@ -547,6 +558,11 @@ async function runInitialization(
   };
 
   try {
+    const win = getMainWindow(contextWindow);
+    const warmup = stopBackgroundWarmup();
+    if (warmup) await warmup;
+    if (isJobCancelled(job)) return finish("cancelled");
+
     publishInitializationProgress({
       status: "running",
       overallDone: 0,
@@ -572,6 +588,9 @@ async function runInitialization(
     });
 
     if (isJobCancelled(job)) return finish("cancelled");
+    if (config.scope === "selected-items" && items.length === 0) {
+      throw new Error("主窗口未选中普通条目。");
+    }
 
     publishInitializationProgress({
       status: "running",
@@ -672,7 +691,7 @@ async function runInitialization(
         shouldCancel: () => isJobCancelled(job),
         onProgress: async (done, total, item, matchResult) => {
           countCCFResult(summary, matchResult);
-          overallDone += 1;
+          overallDone = done;
           publishInitializationProgress({
             status: isJobCancelled(job) ? "cancelling" : "running",
             overallDone,
@@ -687,16 +706,25 @@ async function runInitialization(
           if (done % YIELD_EVERY === 0) await delay(win, 0);
         },
       });
+      if (job.generation !== initializationGeneration) return "cancelled";
+      overallDone = result.processed;
+      publishInitializationProgress({
+        overallDone,
+        stage: "CCF 识别",
+        stageDone: result.processed,
+        stageTotal: result.total,
+      });
       if (result.cancelled) job.cancelRequested = true;
     }
 
     if (casItems.length > 0 && !isJobCancelled(job)) {
+      const ccfDone = overallDone;
       const result = await refreshCASItems(casItems, {
         saveBatchSize: 500,
         shouldCancel: () => isJobCancelled(job),
         onProgress: async (done, total, item, matchResult) => {
           countCASResult(summary, matchResult);
-          overallDone += 1;
+          overallDone = ccfDone + done;
           publishInitializationProgress({
             status: isJobCancelled(job) ? "cancelling" : "running",
             overallDone,
@@ -711,21 +739,31 @@ async function runInitialization(
           if (done % YIELD_EVERY === 0) await delay(win, 0);
         },
       });
+      if (job.generation !== initializationGeneration) return "cancelled";
+      overallDone = ccfDone + result.processed;
+      publishInitializationProgress({
+        overallDone,
+        stage: "CAS 识别",
+        stageDone: result.processed,
+        stageTotal: result.total,
+      });
       if (result.cancelled) job.cancelRequested = true;
     }
 
     return finish(isJobCancelled(job) ? "cancelled" : "completed");
   } catch (error) {
     job.cancelRequested = true;
+    if (job.generation !== initializationGeneration) return "cancelled";
     log("CCF/CAS initialization failed", error);
     softRefreshItemsView([...ccfItems, ...casItems]);
     finishInitializationProgress(
       "error",
-      "初始化失败，已经完成的批次已保留。",
+      "初始化失败：" + describeError(error),
       summary,
     );
     return "cancelled";
   } finally {
+    release();
     if (activeInitializationJob?.id === job.id) {
       activeInitializationJob = undefined;
     }
@@ -741,6 +779,8 @@ export async function startInitialization(
 ): Promise<InitializationOutcome> {
   validateInitializationConfig(config);
   if (activeInitializationPromise) return activeInitializationPromise;
+  const release = tryStartClassification();
+  if (!release) throw new Error("已有识别任务正在运行，请等待任务完成后重试。");
 
   const job: InitializationJob = {
     id: nextInitializationJobID++,
@@ -760,7 +800,7 @@ export async function startInitialization(
     summary: newSummary(),
   });
 
-  const promise = runInitialization(getMainWindow(win), config, job);
+  const promise = Promise.resolve().then(() => runInitialization(win, config, job, release));
   activeInitializationPromise = promise;
   return promise;
 }

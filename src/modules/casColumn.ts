@@ -164,15 +164,20 @@ function getCASBadgeColors(text: string) {
 }
 
 export async function registerCASColumn() {
-  await Zotero.ItemTreeManager.registerColumns({
+  return Zotero.ItemTreeManager.registerColumns({
     pluginID: config.addonID,
     dataKey,
     label: "CAS",
     width: "145",
     zoteroPersist: ["width", "hidden", "sortDirection"],
     dataProvider: (item: Zotero.Item) => {
-      if (!item || item.isAttachment() || item.isNote()) return "";
       try {
+        if (
+          !item ||
+          (typeof item.isRegularItem === "function" && !item.isRegularItem()) ||
+          item.isAttachment?.() ||
+          item.isNote?.()
+        ) return "";
         return formatCASColumnDataForState(
           getCASColumnDisplayState(item),
         );

@@ -91,17 +91,51 @@ function extractExtraVenues(extra: string): string[] {
   return venues;
 }
 
-function isPreprint(item: Zotero.Item): boolean {
-  const fields = [
-    "archiveID",
-    "repository",
-    "libraryCatalog",
-    "DOI",
-    "url",
-    "extra",
-  ];
-  return fields.some((field) =>
-    getField(item, field).toLowerCase().includes("arxiv"),
+const preprintPlatforms: Record<string, string> = {
+  arxiv: "arXiv",
+  biorxiv: "bioRxiv",
+  medrxiv: "medRxiv",
+  chemrxiv: "ChemRxiv",
+  ssrn: "SSRN",
+};
+
+const formalVenueFields = new Set([
+  "publicationTitle",
+  "proceedingsTitle",
+  "conferenceName",
+  "journalAbbreviation",
+  "seriesTitle",
+  "extra",
+]);
+
+export function getPreprintPlatform(value: string): string | undefined {
+  const name = value.trim().match(
+    /^(arxiv|biorxiv|medrxiv|chemrxiv|ssrn)(?=$|\s+(?:preprints?|e-prints?|\d)|\s*[:.,(/\[])/i,
+  )?.[1];
+  return name && preprintPlatforms[name.toLowerCase()];
+}
+
+export function isFormalVenueCandidate(candidate: VenueCandidate): boolean {
+  return formalVenueFields.has(candidate.field) && Boolean(candidate.value.trim()) &&
+    !getPreprintPlatform(candidate.value);
+}
+
+function getPreprintSignal(value: string): string | undefined {
+  const platform = value.match(/\b(arxiv|biorxiv|medrxiv|chemrxiv|ssrn)\b/i)?.[1];
+  if (platform) return preprintPlatforms[platform.toLowerCase()];
+  if (/\b10\.48550\//i.test(value)) return "arXiv";
+  if (/\b10\.26434\//i.test(value)) return "ChemRxiv";
+  if (/\b10\.2139\//i.test(value)) return "SSRN";
+  if (/\b10\.1101\//i.test(value)) return "bioRxiv";
+  return undefined;
+}
+
+function hasFormalIdentifier(item: Zotero.Item): boolean {
+  const identifiers = [getField(item, "DOI"), getField(item, "url")];
+  return identifiers.some((value) =>
+    !getPreprintSignal(value) &&
+    (/\b10\.\d{4,9}\/\S+/i.test(value) ||
+      /^https?:\/\/(?:[^/]+\.)?(?:acm\.org|ieee\.org|springer\.com|nature\.com|sciencedirect\.com|wiley\.com|oup\.com|thecvf\.com|aclanthology\.org)\/\S/i.test(value)),
   );
 }
 
@@ -274,8 +308,15 @@ export function resolveVenueCandidates(item: Zotero.Item): VenueResolution {
     addVenueField(candidates, getField(item, "seriesTitle"), "seriesTitle");
   }
 
-  for (const abbr of extractBracketAbbr(getField(item, "title"))) {
-    addCandidate(candidates, abbr, "title");
+  if (itemType !== "conferencePaper") {
+    for (const field of ["proceedingsTitle", "conferenceName"]) {
+      addVenueField(candidates, getField(item, field), field, "conference");
+    }
+  }
+
+  if (["conferencePaper", "journalArticle", "preprint", "bookSection"].includes(itemType)) {
+    const suffix = getField(item, "title").match(/\(([A-Za-z][A-Za-z0-9+/-]{1,})\)$/);
+    if (suffix) addCandidate(candidates, suffix[1], "title");
   }
 
   for (const venue of extractExtraVenues(getField(item, "extra"))) {
@@ -284,8 +325,19 @@ export function resolveVenueCandidates(item: Zotero.Item): VenueResolution {
 
   addIdentifierHints(candidates, item);
 
+  const preprintPlatform =
+    candidates.map((candidate) => getPreprintPlatform(candidate.value)).find(Boolean) ||
+    ["archiveID", "repository", "libraryCatalog", "DOI", "url", "extra"]
+      .map((field) => getPreprintSignal(getField(item, field)))
+      .find(Boolean);
   return {
     candidates,
-    isPreprint: isPreprint(item),
+    itemType,
+    preprintPlatform,
+    isPreprint: itemType === "preprint" || Boolean(
+      preprintPlatform &&
+      !candidates.some(isFormalVenueCandidate) &&
+      !hasFormalIdentifier(item),
+    ),
   };
 }

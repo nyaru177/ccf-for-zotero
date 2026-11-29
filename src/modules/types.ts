@@ -57,6 +57,8 @@ export interface VenueCandidate {
 export interface VenueResolution {
   candidates: VenueCandidate[];
   isPreprint: boolean;
+  itemType: string;
+  preprintPlatform?: string;
 }
 
 export interface MatchResult {

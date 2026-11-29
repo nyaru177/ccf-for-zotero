@@ -1,19 +1,9 @@
-import {
-  getVenueKindLabel,
-  groupVenuesForBrowse,
-  openManualVenueSelector,
-  venueToManualResult,
-} from "./manualSelector";
 import { config } from "../../package.json";
 import {
   cancelBackgroundWarmup,
   isBackgroundWarmupRunning,
+  stopBackgroundWarmup,
 } from "./backgroundWarmup";
-import {
-  cancelInitialization,
-  isInitializationRunning,
-} from "./initialization";
-import { openPreferencesPane } from "./preferences";
 import {
   ensureCASCatalog,
   getCASCatalogVersion,
@@ -26,208 +16,99 @@ import {
 } from "./casManualSelector";
 import { filterCASItemsByDisplayStatus, refreshCASItems } from "./casService";
 import {
-  clearCASItemStates,
   ignoreCASItems,
   saveCASMatchResults,
   saveManualCASMatches,
 } from "./casStorage";
-import { CASItemState, CASJournal, CASMatchResult } from "./casTypes";
+import { CASJournal } from "./casTypes";
+import { isClassificationRunning, tryStartClassification } from "./classificationTask";
 import { formatItemDiagnostics } from "./diagnostics";
+import {
+  cancelInitialization,
+  isInitializationRunning,
+  isRegularTopLevelItem,
+} from "./initialization";
+import { isCASApplicableItem, resolveJournalIdentityCandidates } from "./journalIdentity";
+import {
+  getVenueKindLabel,
+  groupVenuesForBrowse,
+  openManualVenueSelector,
+  venueToManualResult,
+} from "./manualSelector";
+import { openPreferencesPane } from "./preferences";
 import { filterItemsByDisplayStatus, refreshItemsRank } from "./rankService";
-import { clearItemStates, ignoreItems, saveManualMatches } from "./storage";
-import { CCFKind, CCFRank, CCFVenue, ItemRankState, MatchResult } from "./types";
-import { resolveJournalIdentityCandidates } from "./journalIdentity";
+import { ignoreItems, saveManualMatches } from "./storage";
+import { CCFKind, CCFRank, CCFVenue } from "./types";
 import { resolveVenueCandidates } from "./venueResolver";
-import { refreshItemsViewAndMaintainSelection, softRefreshItemsView } from "./viewRefresh";
+import { getWindowZoteroPane, softRefreshItemsView } from "./viewRefresh";
 
 const REFRESH_YIELD_EVERY = 10;
 const REFRESH_SAVE_BATCH_SIZE = 500;
 const PROGRESS_UPDATE_EVERY = 25;
 const PLUGIN_MENU_ICON =
   "chrome://" + config.addonRef + "/content/icons/ccf-cas-48.png";
+const ITEM_MENU_ID = "ccf-for-zotero-menu";
+const TOOLS_MENU_ID = "ccf-for-zotero-tools-menu";
 
-type RefreshViewMode = "full" | "soft";
+type Ranking = "CCF" | "CAS";
 
-interface ActiveRefreshJob {
-  id: number;
+interface RefreshOptions {
+  rankings: Ranking[];
+  pendingOnly?: boolean;
+  replaceCachedStates?: boolean;
+}
+
+interface RefreshJob {
+  rankings: Ranking[];
   cancelRequested: boolean;
   progressWindow?: ReturnType<typeof createProgressWindow>;
-  lastViewRefreshAt: number;
+  finished: Promise<void>;
 }
 
-interface RefreshItemsWithProgressOptions {
-  filterStatuses?: Array<ItemRankState["status"]>;
-  noMatchedItemsMessage?: string;
-}
-
-let nextRefreshJobID = 1;
-let activeRefreshJob: ActiveRefreshJob | undefined;
-let activeCASRefreshJob: ActiveRefreshJob | undefined;
+const bothRankings: Ranking[] = ["CCF", "CAS"];
+let activeRefreshJob: RefreshJob | undefined;
 
 const text = {
   root: "CCF/CAS 分级助手",
-  taskGroup: "初始化与后台任务",
+  combinedRefresh: "刷新所选条目的 CCF 和 CAS",
+  combinedPending: "只刷新待确认（Unknown / None）",
+  settings: "打开 CCF/CAS 设置...",
+  taskGroup: "后台任务控制",
+  cancelRefresh: "取消当前刷新",
+  cancelInitialization: "取消初始化",
+  cancelWarmup: "取消后台准备",
+  refresh: "刷新所选条目",
+  clearAndRefresh: "清除缓存并重新识别",
+  diagnostics: "显示识别诊断",
+  ignore: "忽略所选条目",
+  restore: "恢复自动匹配",
   ccfGroup: "CCF 分级",
   casGroup: "CAS 中科院分区",
-  refresh: "刷新所选条目的 CCF 分级",
-  refreshUnknownNone: "只刷新 Unknown / CCF None",
-  clearAndRefresh: "清除缓存并重新识别所选条目",
-  cancelRefresh: "取消当前 CCF 刷新",
-  cancelWarmup: "取消后台准备",
-  initialization: "打开 CCF/CAS 设置",
-  cancelInitialization: "取消初始化",
-  diagnostics: "显示识别诊断",
-  manual: "搜索 CCF 会议/期刊并设置...",
-  browse: "按 CCF 分类浏览手动设置...",
-  ignore: "忽略所选条目",
-  restore: "恢复自动匹配",
-  noSelection: "没有选中可刷新的普通条目。",
-  noUnknownNoneSelection: "所选条目中没有 Unknown 或 CCF None。",
-  noActiveRefresh: "当前没有正在运行的 CCF 刷新任务。",
-  refreshAlreadyRunning:
-    "已有 CCF 刷新任务正在运行。请先取消当前任务或等待完成。",
-  initializationRunning: "初始化任务正在运行，请先完成或取消初始化。",
-  manualDone: (count: number, venue: CCFVenue) =>
-    `已为 ${count} 个条目设置为 CCF ${venue.rank} | ${venue.abbr}。`,
-  ignoredDone: (count: number) => `已忽略 ${count} 个条目。`,
-  restoredDone: (count: number) => `已恢复 ${count} 个条目的自动匹配。`,
-  refreshTitle: "CCF 分级刷新",
-  refreshStart: (count: number) => `准备刷新 ${count} 个条目`,
-  refreshScan: (done: number, total: number, title: string) =>
-    `筛选 ${done}/${total}：${title}`,
-  refreshProgress: (done: number, total: number, title: string) =>
-    `正在刷新 ${done}/${total}：${title}`,
-  refreshCancelHint: "可在 Tools/工具 菜单取消，已完成保留。",
-  refreshCancelRequested: "正在取消，将保存已完成结果...",
-  refreshDone: (
-    count: number,
-    summary: { matched: number; none: number; preprint: number; unknown: number },
-  ) =>
-    `完成 ${count} 条：匹配 ${summary.matched}，None ${summary.none}，Preprint ${summary.preprint}，Unknown ${summary.unknown}`,
-  refreshCancelled: (
-    done: number,
-    total: number,
-    summary: { matched: number; none: number; preprint: number; unknown: number },
-  ) =>
-    `已取消 ${done}/${total}：匹配 ${summary.matched}，None ${summary.none}，Preprint ${summary.preprint}，Unknown ${summary.unknown}`,
-  refreshFailed: (message: string) => `刷新失败：${message}`,
-};
-
-const ccfMenuLabels = {
-  refresh: "刷新所选条目",
-  refreshUnknownNone: "只刷新 Unknown / CCF None",
-  clearAndRefresh: "清除缓存并重新识别",
-  cancelRefresh: "取消当前刷新",
-  diagnostics: "显示识别诊断",
-  manual: "搜索会议/期刊并设置...",
+  ccfPending: "只刷新 Unknown / CCF None",
+  casPending: "只刷新 Unknown / CAS None",
+  manualCCF: "搜索会议/期刊并设置...",
   browse: "按分类浏览手动设置...",
-  ignore: "忽略所选条目",
-  restore: "恢复自动匹配",
-};
-
-const casMenuLabels = {
-  refresh: "刷新所选条目",
-  refreshUnknownNone: "只刷新 Unknown / CAS None",
-  clearAndRefresh: "清除缓存并重新识别",
-  cancelRefresh: "取消当前刷新",
-  diagnostics: "显示识别诊断",
-  manual: "搜索期刊并手动设置...",
-  markNone: "手动标记为 CAS None",
-  ignore: "忽略所选条目",
-  restore: "恢复自动匹配",
-};
-
-const casText = {
-  refresh: "CAS：刷新所选条目的中科院分区",
-  refreshUnknownNone: "CAS：只刷新 Unknown / CAS None",
-  clearAndRefresh: "CAS：清除缓存并重新识别",
-  cancelRefresh: "CAS：取消当前刷新",
-  diagnostics: "CAS：显示识别诊断",
-  manual: "CAS：搜索期刊并手动设置...",
-  markNone: "CAS：手动标记为 CAS None",
-  ignore: "CAS：忽略所选条目",
-  restore: "CAS：恢复自动匹配",
-  noUnknownNoneSelection: "所选条目中没有 Unknown 或 CAS None。",
-  noSnapshot:
-    "当前版本未内置可用 CAS 官方/授权快照；确认数据后再刷新。",
-  noActiveRefresh: "当前没有正在运行的 CAS 刷新任务。",
-  refreshAlreadyRunning:
-    "已有 CAS 刷新任务正在运行。请先取消当前任务或等待完成。",
-  initializationRunning: "初始化任务正在运行，请先完成或取消初始化。",
-  manualDone: (count: number, journal: CASJournal) =>
-    `已为 ${count} 个条目设置为 CAS ${journal.majorPlacements?.[0]?.zone || journal.minorPlacements?.[0]?.zone || "?"}区 | ${journal.abbreviation || journal.title}。`,
-  markedNoneDone: (count: number) =>
-    `已将 ${count} 个条目标记为 CAS None。`,
-  ignoredDone: (count: number) => `已忽略 ${count} 个条目的 CAS 分区。`,
-  restoredDone: (count: number) =>
-    `已恢复 ${count} 个条目的 CAS 自动匹配。`,
-  refreshTitle: "CAS 中科院分区刷新",
-  refreshStart: (count: number) => `准备刷新 ${count} 个条目`,
-  refreshScan: (done: number, total: number, title: string) =>
-    `筛选 ${done}/${total}：${title}`,
-  refreshProgress: (done: number, total: number, title: string) =>
-    `正在刷新 ${done}/${total}：${title}`,
+  manualCAS: "搜索期刊并手动设置...",
+  markCASNone: "手动标记为 CAS None",
+  noSelection: "没有选中可刷新的普通条目。",
+  casNotApplicable: "CAS 中科院分区仅适用于期刊条目。",
+  noSnapshot: "当前版本未内置可用 CAS 官方/授权快照；确认数据后再刷新。",
+  refreshAlreadyRunning: "已有识别任务正在运行。请先取消当前任务或等待完成。",
   refreshCancelRequested: "正在取消，将保存已完成结果...",
-  refreshDone: (
-    count: number,
-    summary: {
-      matched: number;
-      none: number;
-      unknown: number;
-      notApplicable: number;
-    },
-  ) =>
-    `完成 ${count} 条：匹配 ${summary.matched}，None ${summary.none}，Unknown ${summary.unknown}，N/A ${summary.notApplicable}`,
-  refreshCancelled: (
-    done: number,
-    total: number,
-    summary: {
-      matched: number;
-      none: number;
-      unknown: number;
-      notApplicable: number;
-    },
-  ) =>
-    `已取消 ${done}/${total}：匹配 ${summary.matched}，None ${summary.none}，Unknown ${summary.unknown}，N/A ${summary.notApplicable}`,
-  refreshFailed: (message: string) => `CAS 刷新失败：${message}`,
 };
 
-const kindOrder: CCFKind[] = ["conference", "journal"];
-const rankOrder: CCFRank[] = ["A", "B", "C", "T1", "T2", "T3"];
-
-function getSelectedRegularItems(): Zotero.Item[] {
-  const items = Zotero.getActiveZoteroPane()?.getSelectedItems() || [];
-  return items.filter((item) => item.isRegularItem());
-}
-
-function refreshItemsView(items: Zotero.Item[] = [], mode: RefreshViewMode = "full") {
-  if (mode === "soft") {
-    softRefreshItemsView(items);
-    return;
-  }
-
-  refreshItemsViewAndMaintainSelection(items);
-}
-
-function maybeRefreshActiveList(job: ActiveRefreshJob, item: Zotero.Item) {
-  const now = Date.now();
-  if (now - job.lastViewRefreshAt < 750) return;
-  job.lastViewRefreshAt = now;
-  refreshItemsView([item], "soft");
+function getSelectedRegularItems(win: Window): Zotero.Item[] {
+  return (getWindowZoteroPane(win)?.getSelectedItems?.() || []).filter(isRegularTopLevelItem);
 }
 
 function alertUser(win: Window, message: string) {
-  (win as any).alert?.(message);
+  win.alert?.(message);
 }
 
-function delay(win: Window, ms = 0) {
+function yieldToZotero() {
   return new Promise<void>((resolve) => {
-    const setTimeoutFromWindow = (win as any).setTimeout;
-    if (setTimeoutFromWindow) {
-      setTimeoutFromWindow.call(win, resolve, ms);
-    } else {
-      setTimeout(resolve, ms);
-    }
+    if (typeof Zotero.setTimeout === "function") Zotero.setTimeout(resolve, 0);
+    else setTimeout(resolve, 0);
   });
 }
 
@@ -235,91 +116,6 @@ function truncate(value: string, maxLength = 36) {
   const chars = [...value.trim()];
   if (chars.length <= maxLength) return value.trim();
   return `${chars.slice(0, maxLength - 1).join("")}…`;
-}
-
-function getItemTitle(item: Zotero.Item) {
-  return truncate(item.getField("title") || `条目 ${item.id}`);
-}
-
-function getSuggestedQuery(items: Zotero.Item[]) {
-  const firstItem = items[0];
-  if (!firstItem) return "";
-  return resolveVenueCandidates(firstItem).candidates.find((candidate) =>
-    candidate.value.trim(),
-  )?.value || "";
-}
-
-function getSuggestedCASQuery(items: Zotero.Item[]) {
-  const firstItem = items[0];
-  if (!firstItem) return "";
-  const candidates = resolveJournalIdentityCandidates(firstItem);
-  return (
-    candidates.find((candidate) => candidate.kind !== "issn")?.value ||
-    candidates[0]?.value ||
-    ""
-  );
-}
-
-function getManualCASNoneText(item: Zotero.Item) {
-  return (
-    resolveJournalIdentityCandidates(item).find(
-      (candidate) => candidate.kind !== "issn",
-    )?.value ||
-    item.getField("title") ||
-    `条目 ${item.id}`
-  );
-}
-
-function createProgressWindow(win: Window, count: number) {
-  try {
-    return new ztoolkit.ProgressWindow(text.refreshTitle, {
-      window: win,
-      closeOnClick: false,
-      closeOtherProgressWindows: true,
-    })
-      .createLine({
-        text: text.refreshStart(count),
-        progress: 0,
-      })
-      .show(-1);
-  } catch (error) {
-    ztoolkit.log("Could not open CCF refresh progress window", error);
-    return undefined;
-  }
-}
-
-function createCASProgressWindow(win: Window, count: number) {
-  try {
-    return new ztoolkit.ProgressWindow(casText.refreshTitle, {
-      window: win,
-      closeOnClick: false,
-      closeOtherProgressWindows: true,
-    })
-      .createLine({
-        text: casText.refreshStart(count),
-        progress: 0,
-      })
-      .show(-1);
-  } catch (error) {
-    ztoolkit.log("Could not open CAS refresh progress window", error);
-    return undefined;
-  }
-}
-
-function updateProgressWindow(
-  progressWindow: ReturnType<typeof createProgressWindow>,
-  line: { type?: string; text?: string; progress?: number },
-  closeAfterMs?: number,
-) {
-  if (!progressWindow) return;
-  try {
-    progressWindow.changeLine(line);
-    if (closeAfterMs !== undefined) {
-      progressWindow.startCloseTimer(closeAfterMs);
-    }
-  } catch (error) {
-    ztoolkit.log("Could not update CCF refresh progress window", error);
-  }
 }
 
 function formatErrorMessage(error: unknown) {
@@ -339,435 +135,326 @@ function formatErrorMessage(error: unknown) {
   return truncate(raw, 90);
 }
 
-function countResult(
-  summary: { matched: number; none: number; preprint: number; unknown: number },
-  result: MatchResult,
-) {
-  if (result.status === "matched") summary.matched += 1;
-  if (result.status === "none") summary.none += 1;
-  if (result.status === "preprint") summary.preprint += 1;
-  if (result.status === "unknown") summary.unknown += 1;
-}
-
-function countCASResult(
-  summary: { matched: number; none: number; unknown: number; notApplicable: number },
-  result: CASMatchResult,
-) {
-  if (result.status === "matched") summary.matched += 1;
-  if (result.status === "not-listed") summary.none += 1;
-  if (result.status === "unknown") summary.unknown += 1;
-  if (result.status === "not-applicable") summary.notApplicable += 1;
-}
-
-async function refreshItemsWithProgress(
-  win: Window,
-  items: Zotero.Item[],
-  options: RefreshItemsWithProgressOptions = {},
-) {
-  if (items.length === 0) {
-    alertUser(win, text.noSelection);
-    return;
-  }
-  if (isInitializationRunning()) {
-    alertUser(win, text.initializationRunning);
-    return;
-  }
-  cancelBackgroundWarmup();
-  if (activeRefreshJob) {
-    alertUser(win, text.refreshAlreadyRunning);
-    return;
-  }
-
-  const job: ActiveRefreshJob = {
-    id: nextRefreshJobID++,
-    cancelRequested: false,
-    lastViewRefreshAt: Date.now(),
-  };
-  const progressWindow = createProgressWindow(win, items.length);
-  job.progressWindow = progressWindow;
-  activeRefreshJob = job;
-  const summary = { matched: 0, none: 0, preprint: 0, unknown: 0 };
-
+function createProgressWindow(win: Window, title: string, count: number) {
   try {
-    let itemsToRefresh = items;
-
-    if (options.filterStatuses?.length) {
-      const filterResult = await filterItemsByDisplayStatus(
-        items,
-        options.filterStatuses,
-        {
-          shouldCancel: () => job.cancelRequested,
-          onProgress: async (done, total, item) => {
-            if (
-              progressWindow &&
-              (done === 1 ||
-                done === total ||
-                done % PROGRESS_UPDATE_EVERY === 0)
-            ) {
-              updateProgressWindow(progressWindow, {
-                text: job.cancelRequested
-                  ? text.refreshCancelRequested
-                  : text.refreshScan(done, total, getItemTitle(item)),
-                progress: Math.round((done / total) * 100),
-              });
-            }
-
-            if (done % REFRESH_YIELD_EVERY === 0) {
-              await delay(win, 0);
-            }
-          },
-        },
-      );
-
-      if (filterResult.cancelled) {
-        updateProgressWindow(
-          progressWindow,
-          {
-            text: text.refreshCancelled(
-              filterResult.processed,
-              filterResult.total,
-              summary,
-            ),
-            progress: Math.round(
-              (filterResult.processed / filterResult.total) * 100,
-            ),
-          },
-          4000,
-        );
-        return;
-      }
-
-      itemsToRefresh = filterResult.items;
-      if (itemsToRefresh.length === 0) {
-        const message = options.noMatchedItemsMessage || text.noSelection;
-        if (progressWindow) {
-          updateProgressWindow(
-            progressWindow,
-            {
-              text: message,
-              progress: 100,
-            },
-            3000,
-          );
-        } else {
-          alertUser(win, message);
-        }
-        return;
-      }
-
-      updateProgressWindow(progressWindow, {
-        text: `${text.refreshStart(itemsToRefresh.length)}（${text.refreshCancelHint}）`,
-        progress: 0,
-      });
-      await delay(win, 0);
-    }
-
-    const result = await refreshItemsRank(itemsToRefresh, {
-      saveBatchSize: REFRESH_SAVE_BATCH_SIZE,
-      shouldCancel: () => job.cancelRequested,
-      onProgress: async (done, total, item, matchResult) => {
-        countResult(summary, matchResult);
-        if (
-          progressWindow &&
-          (done === 1 || done === total || done % PROGRESS_UPDATE_EVERY === 0)
-        ) {
-          updateProgressWindow(progressWindow, {
-            text: job.cancelRequested
-              ? text.refreshCancelRequested
-              : text.refreshProgress(done, total, getItemTitle(item)),
-            progress: Math.round((done / total) * 100),
-          });
-        }
-
-        maybeRefreshActiveList(job, item);
-
-        if (done % REFRESH_YIELD_EVERY === 0) {
-          await delay(win, 0);
-        }
-      },
-    });
-
-    refreshItemsView(
-      result.entries.map((entry) => entry.item),
-      "soft",
-    );
-    if (progressWindow) {
-      if (result.cancelled) {
-        updateProgressWindow(
-          progressWindow,
-          {
-            text: text.refreshCancelled(result.processed, result.total, summary),
-            progress: Math.round((result.processed / result.total) * 100),
-          },
-          5000,
-        );
-      } else {
-        updateProgressWindow(
-          progressWindow,
-          {
-            type: "success",
-            text: text.refreshDone(result.processed, summary),
-            progress: 100,
-          },
-          4000,
-        );
-      }
-    } else if (result.cancelled) {
-      alertUser(win, text.refreshCancelled(result.processed, result.total, summary));
-    } else {
-      alertUser(win, text.refreshDone(result.processed, summary));
-    }
+    return new ztoolkit.ProgressWindow(title, {
+      window: win,
+      closeOnClick: false,
+      closeOtherProgressWindows: true,
+    })
+      .createLine({ text: `准备刷新 ${count} 个条目`, progress: 0 })
+      .show(-1);
   } catch (error) {
-    ztoolkit.log("CCF refresh failed", error);
-    const failureText = text.refreshFailed(formatErrorMessage(error));
-    if (progressWindow) {
-      updateProgressWindow(
-        progressWindow,
-        { type: "fail", text: failureText, progress: 100 },
-        6000,
-      );
-    } else {
-      alertUser(win, failureText);
-    }
-  } finally {
-    if (activeRefreshJob?.id === job.id) {
-      activeRefreshJob = undefined;
-    }
+    ztoolkit.log("Could not open CCF/CAS refresh progress window", error);
+    return undefined;
   }
 }
 
-function cancelActiveRefresh(win: Window) {
-  if (!activeRefreshJob) {
-    alertUser(win, text.noActiveRefresh);
-    return;
+function updateProgressWindow(
+  progressWindow: RefreshJob["progressWindow"],
+  line: { type?: string; text?: string; progress?: number },
+  closeAfterMs?: number,
+) {
+  if (!progressWindow) return;
+  try {
+    progressWindow.changeLine(line);
+    if (closeAfterMs !== undefined) progressWindow.startCloseTimer(closeAfterMs);
+  } catch (error) {
+    ztoolkit.log("Could not update CCF/CAS refresh progress window", error);
   }
+}
 
+function isRefreshBlocked() {
+  return isClassificationRunning() || isInitializationRunning() ||
+    isBackgroundWarmupRunning() || Boolean(activeRefreshJob);
+}
+
+function canChangeClassification(win: Window) {
+  if (!isRefreshBlocked()) return true;
+  alertUser(win, text.refreshAlreadyRunning);
+  return false;
+}
+
+function canCancelRefresh(ranking?: Ranking) {
+  return Boolean(
+    activeRefreshJob &&
+    !activeRefreshJob.cancelRequested &&
+    (!ranking || activeRefreshJob.rankings.includes(ranking)),
+  );
+}
+
+function cancelActiveRefresh(ranking?: Ranking) {
+  if (!activeRefreshJob || !canCancelRefresh(ranking)) return;
   activeRefreshJob.cancelRequested = true;
   updateProgressWindow(activeRefreshJob.progressWindow, {
     text: text.refreshCancelRequested,
   });
 }
 
-async function refreshCASItemsWithProgress(
-  win: Window,
-  items: Zotero.Item[],
-  options: {
-    filterStatuses?: Array<CASItemState["status"]>;
-    noMatchedItemsMessage?: string;
-  } = {},
+export async function stopMenuRefresh(): Promise<void> {
+  const job = activeRefreshJob;
+  if (!job) return;
+  cancelActiveRefresh();
+  await job.finished;
+}
+
+function formatRefreshSummary(
+  ranking: Ranking,
+  result: {
+    entries: Array<{ result: { status: string } }>;
+    processed: number;
+  },
 ) {
+  const counts = new Map<string, number>();
+  for (const { result: entry } of result.entries) {
+    counts.set(entry.status, (counts.get(entry.status) || 0) + 1);
+  }
+  const skipped = result.processed - result.entries.length;
+  const details = [`匹配 ${counts.get("matched") || 0}`];
+  if (ranking === "CCF") {
+    details.push(`None ${counts.get("none") || 0}`, `Preprint ${counts.get("preprint") || 0}`);
+  } else {
+    details.push(`None ${counts.get("not-listed") || 0}`, `N/A ${counts.get("not-applicable") || 0}`);
+    if (counts.has("data-missing")) details.push(`数据未内置 ${counts.get("data-missing")}`);
+  }
+  details.push(`Unknown ${counts.get("unknown") || 0}`);
+  if (skipped) details.push(`跳过手动设置或忽略 ${skipped} 条`);
+  return `${ranking} 更新 ${result.entries.length} 条（${details.join("，")}）`;
+}
+
+async function refreshSelected(win: Window, options: RefreshOptions) {
+  const items = getSelectedRegularItems(win);
   if (items.length === 0) {
     alertUser(win, text.noSelection);
     return;
   }
-  if (isInitializationRunning()) {
-    alertUser(win, casText.initializationRunning);
-    return;
-  }
-  cancelBackgroundWarmup();
-  if (!hasBundledCASSnapshot()) {
-    alertUser(win, casText.noSnapshot);
-    return;
-  }
-  if (activeCASRefreshJob) {
-    alertUser(win, casText.refreshAlreadyRunning);
+  if (!canChangeClassification(win)) return;
+  if (options.rankings.length === 1 && options.rankings[0] === "CAS" && !hasBundledCASSnapshot()) {
+    alertUser(win, text.noSnapshot);
     return;
   }
 
-  const job: ActiveRefreshJob = {
-    id: nextRefreshJobID++,
-    cancelRequested: false,
-    lastViewRefreshAt: Date.now(),
+  const release = tryStartClassification();
+  if (!release) {
+    alertUser(win, text.refreshAlreadyRunning);
+    return;
+  }
+  const title = `${options.rankings.join("/")} 分级刷新`;
+  let finishJob!: () => void;
+  const finished = new Promise<void>((resolve) => { finishJob = resolve; });
+  const job: RefreshJob = { rankings: options.rankings, cancelRequested: false, finished };
+  activeRefreshJob = job;
+  job.progressWindow = createProgressWindow(win, title, items.length);
+  const changed = new Set<Zotero.Item>();
+  const summaries: string[] = [];
+  const stages = options.rankings.length * (options.pendingOnly ? 2 : 1);
+  let stage = 0;
+  let progress = 0;
+  let lastViewRefreshAt = Date.now();
+
+  const report = (ranking: Ranking, action: string) =>
+    async (done: number, total: number, item: Zotero.Item) => {
+      progress = Math.round(((stage + done / total) / stages) * 100);
+      if (done === 1 || done === total || done % PROGRESS_UPDATE_EVERY === 0) {
+        updateProgressWindow(job.progressWindow, {
+          text: job.cancelRequested
+            ? text.refreshCancelRequested
+            : `${ranking} ${action} ${done}/${total}：${truncate(item.getField("title") || `条目 ${item.id}`)}`,
+          progress,
+        });
+      }
+      if (done % REFRESH_YIELD_EVERY === 0) await yieldToZotero();
+    };
+
+  const finish = (message: string, type: string, closeAfterMs: number) => {
+    if (job.progressWindow) {
+      updateProgressWindow(job.progressWindow, { text: message, type, progress }, closeAfterMs);
+    } else {
+      alertUser(win, message);
+    }
   };
-  const progressWindow = createCASProgressWindow(win, items.length);
-  job.progressWindow = progressWindow;
-  activeCASRefreshJob = job;
-  const summary = { matched: 0, none: 0, unknown: 0, notApplicable: 0 };
 
   try {
-    let itemsToRefresh = items;
+    const warmup = stopBackgroundWarmup();
+    if (warmup) await warmup;
+    for (const ranking of options.rankings) {
+      if (job.cancelRequested) break;
+      let toRefresh = items;
 
-    if (options.filterStatuses?.length) {
-      const filterResult = await filterCASItemsByDisplayStatus(
-        items,
-        options.filterStatuses,
-        {
+      if (options.pendingOnly) {
+        const filterOptions = {
           shouldCancel: () => job.cancelRequested,
-          onProgress: async (done, total, item) => {
-            if (
-              progressWindow &&
-              (done === 1 ||
-                done === total ||
-                done % PROGRESS_UPDATE_EVERY === 0)
-            ) {
-              updateProgressWindow(progressWindow, {
-                text: job.cancelRequested
-                  ? casText.refreshCancelRequested
-                  : casText.refreshScan(done, total, getItemTitle(item)),
-                progress: Math.round((done / total) * 100),
-              });
-            }
-
-            if (done % REFRESH_YIELD_EVERY === 0) {
-              await delay(win, 0);
-            }
-          },
-        },
-      );
-
-      if (filterResult.cancelled) {
-        updateProgressWindow(
-          progressWindow,
-          {
-            text: casText.refreshCancelled(
-              filterResult.processed,
-              filterResult.total,
-              summary,
-            ),
-            progress: Math.round(
-              (filterResult.processed / filterResult.total) * 100,
-            ),
-          },
-          4000,
-        );
-        return;
+          onProgress: report(ranking, "筛选"),
+        };
+        const filtered = ranking === "CCF"
+          ? await filterItemsByDisplayStatus(items, ["unknown", "none"], filterOptions)
+          : await filterCASItemsByDisplayStatus(items, ["unknown", "not-listed"], filterOptions);
+        if (filtered.cancelled) break;
+        stage += 1;
+        toRefresh = filtered.items;
       }
 
-      itemsToRefresh = filterResult.items;
-      if (itemsToRefresh.length === 0) {
-        const message = options.noMatchedItemsMessage || text.noSelection;
-        if (progressWindow) {
-          updateProgressWindow(
-            progressWindow,
-            {
-              text: message,
-              progress: 100,
-            },
-            3000,
-          );
-        } else {
-          alertUser(win, message);
-        }
-        return;
+      if (toRefresh.length) {
+        const reportRefresh = report(ranking, "正在刷新");
+        const refreshOptions = {
+          saveBatchSize: REFRESH_SAVE_BATCH_SIZE,
+          preserveManual: !options.replaceCachedStates,
+          shouldCancel: () => job.cancelRequested,
+          onProgress: async (done: number, total: number, item: Zotero.Item) => {
+            changed.add(item);
+            await reportRefresh(done, total, item);
+            const now = Date.now();
+            if (!win.closed && options.rankings.length === 1 && now - lastViewRefreshAt >= 750) {
+              lastViewRefreshAt = now;
+              softRefreshItemsView([item], win);
+            }
+          },
+        };
+        const result = ranking === "CCF"
+          ? await refreshItemsRank(toRefresh, refreshOptions)
+          : await refreshCASItems(toRefresh, refreshOptions);
+        summaries.push(formatRefreshSummary(ranking, result));
+        if (result.cancelled) break;
       }
-
-      updateProgressWindow(progressWindow, {
-        text: `${casText.refreshStart(itemsToRefresh.length)}（${text.refreshCancelHint}）`,
-        progress: 0,
-      });
-      await delay(win, 0);
+      stage += 1;
     }
 
-    const result = await refreshCASItems(itemsToRefresh, {
-      saveBatchSize: REFRESH_SAVE_BATCH_SIZE,
-      shouldCancel: () => job.cancelRequested,
-      onProgress: async (done, total, item, matchResult) => {
-        countCASResult(summary, matchResult);
-        if (
-          progressWindow &&
-          (done === 1 || done === total || done % PROGRESS_UPDATE_EVERY === 0)
-        ) {
-          updateProgressWindow(progressWindow, {
-            text: job.cancelRequested
-              ? casText.refreshCancelRequested
-              : casText.refreshProgress(done, total, getItemTitle(item)),
-            progress: Math.round((done / total) * 100),
-          });
-        }
-
-        maybeRefreshActiveList(job, item);
-
-        if (done % REFRESH_YIELD_EVERY === 0) {
-          await delay(win, 0);
-        }
-      },
-    });
-
-    refreshItemsView(
-      result.entries.map((entry) => entry.item),
-      "soft",
-    );
-    if (progressWindow) {
-      if (result.cancelled) {
-        updateProgressWindow(
-          progressWindow,
-          {
-            text: casText.refreshCancelled(result.processed, result.total, summary),
-            progress: Math.round((result.processed / result.total) * 100),
-          },
-          5000,
-        );
-      } else {
-        updateProgressWindow(
-          progressWindow,
-          {
-            type: "success",
-            text: casText.refreshDone(result.processed, summary),
-            progress: 100,
-          },
-          4000,
-        );
-      }
-    } else if (result.cancelled) {
-      alertUser(win, casText.refreshCancelled(result.processed, result.total, summary));
+    const summary = summaries.join("；");
+    if (job.cancelRequested) {
+      finish(summary ? `已取消。${summary}` : "已取消刷新。", "default", 5000);
     } else {
-      alertUser(win, casText.refreshDone(result.processed, summary));
+      progress = 100;
+      finish(summary || "所选条目没有待确认的自动识别结果。", "success", 4000);
     }
   } catch (error) {
-    ztoolkit.log("CAS refresh failed", error);
-    const failureText = casText.refreshFailed(formatErrorMessage(error));
-    if (progressWindow) {
-      updateProgressWindow(
-        progressWindow,
-        { type: "fail", text: failureText, progress: 100 },
-        6000,
-      );
-    } else {
-      alertUser(win, failureText);
-    }
+    ztoolkit.log("CCF/CAS refresh failed", error);
+    finish(`刷新失败：${formatErrorMessage(error)}`, "fail", 6000);
   } finally {
-    if (activeCASRefreshJob?.id === job.id) {
-      activeCASRefreshJob = undefined;
-    }
+    if (!win.closed && changed.size) softRefreshItemsView([...changed], win);
+    activeRefreshJob = undefined;
+    release();
+    finishJob();
   }
 }
 
-function cancelActiveCASRefresh(win: Window) {
-  if (!activeCASRefreshJob) {
-    alertUser(win, casText.noActiveRefresh);
+async function showDiagnostics(win: Window, ranking: Ranking) {
+  const item = getSelectedRegularItems(win)[0];
+  if (!item) {
+    alertUser(win, text.noSelection);
     return;
   }
-
-  activeCASRefreshJob.cancelRequested = true;
-  updateProgressWindow(activeCASRefreshJob.progressWindow, {
-    text: casText.refreshCancelRequested,
-  });
+  try {
+    if (ranking === "CAS") await ensureCASCatalog();
+    alertUser(win, ranking === "CCF" ? formatItemDiagnostics(item) : formatCASItemDiagnostics(item));
+  } catch (error) {
+    ztoolkit.log("Could not show CCF/CAS item diagnostics", error);
+    alertUser(win, `无法显示识别诊断：${formatErrorMessage(error)}`);
+  }
 }
 
-function openSettingsFromMenu(win: Window) {
-  if (activeRefreshJob || activeCASRefreshJob) {
-    alertUser(win, "当前有批量刷新任务正在运行，请先完成或取消刷新。 ");
+function setManualVenue(win: Window, items: Zotero.Item[], venue: CCFVenue) {
+  saveManualMatches(items, venueToManualResult(venue));
+  softRefreshItemsView(items, win);
+  alertUser(win, `已为 ${items.length} 个条目设置为 CCF ${venue.rank} | ${venue.abbr}。`);
+}
+
+async function selectManualVenue(win: Window) {
+  const items = getSelectedRegularItems(win);
+  if (items.length === 0) {
+    alertUser(win, text.noSelection);
     return;
   }
-  if (!openPreferencesPane()) {
-    alertUser(win, "无法打开 CCF/CAS 设置，请查看 Zotero 错误日志。");
+  if (!canChangeClassification(win)) return;
+  const query = resolveVenueCandidates(items[0]).candidates[0]?.value || "";
+  const venue = await openManualVenueSelector(win, query);
+  if (venue && canChangeClassification(win)) setManualVenue(win, items, venue);
+}
+
+function getSelectedCASItems(win: Window): Zotero.Item[] {
+  const items = getSelectedRegularItems(win).filter(isCASApplicableItem);
+  if (items.length === 0) alertUser(win, text.casNotApplicable);
+  return items;
+}
+
+function getCASQuery(item: Zotero.Item): string {
+  const candidates = resolveJournalIdentityCandidates(item);
+  return candidates.find((candidate) => candidate.kind !== "issn")?.value ||
+    candidates[0]?.value || "";
+}
+
+async function selectManualCASJournal(win: Window) {
+  const items = getSelectedCASItems(win);
+  if (!items.length || !canChangeClassification(win)) return;
+  if (!hasBundledCASSnapshot()) {
+    alertUser(win, text.noSnapshot);
+    return;
   }
+  const journal = await openManualCASJournalSelector(win, getCASQuery(items[0]));
+  if (!journal || !canChangeClassification(win)) return;
+  setManualCASJournal(win, items, journal);
+}
+
+function setManualCASJournal(win: Window, items: Zotero.Item[], journal: CASJournal) {
+  const result = casJournalToManualResult(journal);
+  saveManualCASMatches(items, result, getCASCatalogVersion());
+  softRefreshItemsView(items, win);
+  const zone = result.majorPlacements?.[0]?.zone || result.minorPlacements?.[0]?.zone || "?";
+  alertUser(win, `已为 ${items.length} 个条目设置为 CAS ${zone}区 | ${journal.abbreviation || journal.title}。`);
+}
+
+function markSelectedCASNone(win: Window) {
+  const items = getSelectedCASItems(win);
+  if (!items.length || !canChangeClassification(win)) return;
+
+  saveCASMatchResults(
+    items.map((item) => {
+      const venueText = resolveJournalIdentityCandidates(item).find(
+        (candidate) => candidate.kind !== "issn",
+      )?.value || item.getField("title") || `条目 ${item.id}`;
+      return {
+        item,
+        result: {
+          status: "not-listed",
+          source: "manual",
+          venueText,
+          matchedField: "manual",
+          matchedValue: venueText,
+          matchMethod: "用户手动标记 CAS None",
+          confidence: 1,
+        },
+      };
+    }),
+    getCASCatalogVersion(),
+  );
+  softRefreshItemsView(items, win);
+  alertUser(win, `已将 ${items.length} 个条目标记为 CAS None。`);
+}
+
+function ignoreSelected(win: Window, ranking: Ranking) {
+  if (!canChangeClassification(win)) return;
+  const items = ranking === "CCF" ? getSelectedRegularItems(win) : getSelectedCASItems(win);
+  if (items.length === 0) {
+    if (ranking === "CCF") alertUser(win, text.noSelection);
+    return;
+  }
+  if (ranking === "CCF") ignoreItems(items);
+  else ignoreCASItems(items);
+  softRefreshItemsView(items, win);
+  alertUser(win, `已忽略 ${items.length} 个条目的 ${ranking} 分级。`);
 }
 
 function setMenuItemDisabled(item: Element, disabled: boolean) {
-  if (disabled) {
-    item.setAttribute("disabled", "true");
-  } else {
-    item.removeAttribute("disabled");
-  }
+  if (disabled) item.setAttribute("disabled", "true");
+  else item.removeAttribute("disabled");
 }
 
-function appendMenuItem(
-  doc: Document,
-  popup: Element,
-  label: string,
-  onCommand: () => void,
-) {
+function onPopupShowing(popup: Element, update: () => void) {
+  popup.addEventListener("popupshowing", (event: Event) => {
+    if (event.target === popup) update();
+  });
+}
+
+function appendMenuItem(doc: Document, popup: Element, label: string, onCommand: () => void) {
   const item = doc.createXULElement("menuitem");
   item.setAttribute("label", label);
   item.addEventListener("command", onCommand);
@@ -778,480 +465,177 @@ function appendMenuItem(
 function appendMenuSubmenu(doc: Document, popup: Element, label: string) {
   const menu = doc.createXULElement("menu");
   menu.setAttribute("label", label);
-  const submenuPopup = doc.createXULElement("menupopup");
-  menu.appendChild(submenuPopup);
+  const submenu = doc.createXULElement("menupopup");
+  menu.appendChild(submenu);
   popup.appendChild(menu);
-  return submenuPopup;
+  return { menu, popup: submenu };
 }
 
-function applyPluginMenuIcon(menu: Element) {
-  menu.setAttribute("class", "menu-iconic");
-  menu.setAttribute("image", PLUGIN_MENU_ICON);
-}
+const kindOrder: CCFKind[] = ["conference", "journal"];
+const rankOrder: CCFRank[] = ["A", "B", "C", "T1", "T2", "T3"];
+let browseData: {
+  groups: ReturnType<typeof groupVenuesForBrowse>;
+  abbrCounts: Map<string, number>;
+} | undefined;
 
-async function refreshSelectedItems(win: Window) {
-  await refreshItemsWithProgress(win, getSelectedRegularItems());
-}
-
-async function refreshSelectedUnknownNoneItems(win: Window) {
-  await refreshItemsWithProgress(win, getSelectedRegularItems(), {
-    filterStatuses: ["unknown", "none"],
-    noMatchedItemsMessage: text.noUnknownNoneSelection,
-  });
-}
-
-async function clearSelectedCacheAndRefresh(win: Window) {
-  const items = getSelectedRegularItems();
-  if (items.length === 0) {
-    alertUser(win, text.noSelection);
-    return;
-  }
-
-  clearItemStates(items);
-  await refreshItemsWithProgress(win, items);
-}
-
-async function refreshSelectedCASItems(win: Window) {
-  await refreshCASItemsWithProgress(win, getSelectedRegularItems());
-}
-
-async function refreshSelectedCASUnknownNoneItems(win: Window) {
-  await refreshCASItemsWithProgress(win, getSelectedRegularItems(), {
-    filterStatuses: ["unknown", "not-listed"],
-    noMatchedItemsMessage: casText.noUnknownNoneSelection,
-  });
-}
-
-async function clearSelectedCASCacheAndRefresh(win: Window) {
-  const items = getSelectedRegularItems();
-  if (items.length === 0) {
-    alertUser(win, text.noSelection);
-    return;
-  }
-
-  clearCASItemStates(items);
-  await refreshCASItemsWithProgress(win, items);
-}
-
-function showSelectedDiagnostics(win: Window) {
-  const item = getSelectedRegularItems()[0];
-  if (!item) {
-    alertUser(win, text.noSelection);
-    return;
-  }
-
-  alertUser(win, formatItemDiagnostics(item));
-}
-
-async function showSelectedCASDiagnostics(win: Window) {
-  const item = getSelectedRegularItems()[0];
-  if (!item) {
-    alertUser(win, text.noSelection);
-    return;
-  }
-
-  await ensureCASCatalog();
-  alertUser(win, formatCASItemDiagnostics(item));
-}
-
-function setManualVenue(win: Window, items: Zotero.Item[], venue: CCFVenue) {
-  saveManualMatches(items, venueToManualResult(venue));
-  refreshItemsView(items, "soft");
-  alertUser(win, text.manualDone(items.length, venue));
-}
-
-async function selectManualVenue(win: Window) {
-  const items = getSelectedRegularItems();
-  if (items.length === 0) {
-    alertUser(win, text.noSelection);
-    return;
-  }
-
-  const venue = await openManualVenueSelector(win, getSuggestedQuery(items));
-  if (!venue) return;
-  setManualVenue(win, items, venue);
-}
-
-function setManualCASJournal(
-  win: Window,
-  items: Zotero.Item[],
-  journal: CASJournal,
-) {
-  saveManualCASMatches(
-    items,
-    casJournalToManualResult(journal),
-    getCASCatalogVersion(),
-  );
-  refreshItemsView(items, "soft");
-  alertUser(win, casText.manualDone(items.length, journal));
-}
-
-async function selectManualCASJournal(win: Window) {
-  const items = getSelectedRegularItems();
-  if (items.length === 0) {
-    alertUser(win, text.noSelection);
-    return;
-  }
-  if (!hasBundledCASSnapshot()) {
-    alertUser(win, casText.noSnapshot);
-    return;
-  }
-
-  const journal = await openManualCASJournalSelector(
-    win,
-    getSuggestedCASQuery(items),
-  );
-  if (!journal) return;
-  setManualCASJournal(win, items, journal);
-}
-
-function markSelectedCASNone(win: Window) {
-  const items = getSelectedRegularItems();
-  if (items.length === 0) {
-    alertUser(win, text.noSelection);
-    return;
-  }
-
-  saveCASMatchResults(
-    items.map((item) => ({
-      item,
-      result: {
-        status: "not-listed",
-        source: "manual",
-        venueText: getManualCASNoneText(item),
-        matchedField: "manual",
-        matchedValue: getManualCASNoneText(item),
-        matchMethod: "用户手动标记 CAS None",
-        confidence: 1,
-        catalogVersion: getCASCatalogVersion(),
-      },
-    })),
-    getCASCatalogVersion(),
-  );
-  refreshItemsView(items, "soft");
-  alertUser(win, casText.markedNoneDone(items.length));
-}
-
-function countVenueAbbrs(
-  groups: Map<CCFKind, Map<string, Map<CCFRank, CCFVenue[]>>>,
-) {
+function countVenueAbbrs(groups: ReturnType<typeof groupVenuesForBrowse>) {
   const counts = new Map<string, number>();
-  for (const categoryMap of groups.values()) {
-    for (const rankMap of categoryMap.values()) {
-      for (const venues of rankMap.values()) {
-        for (const venue of venues) {
-          counts.set(venue.abbr, (counts.get(venue.abbr) || 0) + 1);
-        }
+  for (const categories of groups.values()) {
+    for (const ranks of categories.values()) {
+      for (const venues of ranks.values()) {
+        for (const { abbr } of venues) counts.set(abbr, (counts.get(abbr) || 0) + 1);
       }
     }
   }
   return counts;
 }
 
-function createManualVenueMenuItem(
-  doc: Document,
-  win: Window,
-  venue: CCFVenue,
-  abbrCounts: Map<string, number>,
-) {
-  const item = doc.createXULElement("menuitem");
-  const label =
-    (abbrCounts.get(venue.abbr) || 0) > 1
-      ? `${venue.abbr} - ${venue.fullName}`
-      : venue.abbr;
-  item.setAttribute("label", label);
-  item.setAttribute("tooltiptext", venue.fullName);
-  item.addEventListener("command", () => {
-    const items = getSelectedRegularItems();
-    if (items.length === 0) {
-      alertUser(win, text.noSelection);
-      return;
+function appendBrowseMenu(doc: Document, win: Window, popup: Element) {
+  const browse = appendMenuSubmenu(doc, popup, text.browse);
+  let built = false;
+  onPopupShowing(browse.popup, () => {
+    if (built) return;
+    if (!browseData) {
+      const groups = groupVenuesForBrowse();
+      browseData = { groups, abbrCounts: countVenueAbbrs(groups) };
     }
-    setManualVenue(win, items, venue);
-  });
-  return item;
-}
-
-function appendBrowseMenu(
-  doc: Document,
-  win: _ZoteroTypes.MainWindow,
-  popup: Element,
-  label = text.browse,
-) {
-  const browse = doc.createXULElement("menu");
-  browse.setAttribute("label", label);
-  const browsePopup = doc.createXULElement("menupopup");
-  browse.appendChild(browsePopup);
-
-  const groups = groupVenuesForBrowse();
-  const abbrCounts = countVenueAbbrs(groups);
-  for (const kind of kindOrder) {
-    const categoryMap = groups.get(kind);
-    if (!categoryMap) continue;
-
-    const kindMenu = doc.createXULElement("menu");
-    kindMenu.setAttribute("label", getVenueKindLabel(kind));
-    const kindPopup = doc.createXULElement("menupopup");
-    kindMenu.appendChild(kindPopup);
-
-    const categories = [...categoryMap.entries()].sort((a, b) =>
-      a[0].localeCompare(b[0], "zh-CN"),
-    );
-    for (const [category, rankMap] of categories) {
-      const categoryMenu = doc.createXULElement("menu");
-      categoryMenu.setAttribute("label", category);
-      const categoryPopup = doc.createXULElement("menupopup");
-      categoryMenu.appendChild(categoryPopup);
-
-      for (const rank of rankOrder) {
-        const venues = rankMap.get(rank);
-        if (!venues?.length) continue;
-
-        const rankMenu = doc.createXULElement("menu");
-        rankMenu.setAttribute("label", `CCF ${rank}`);
-        const rankPopup = doc.createXULElement("menupopup");
-        rankMenu.appendChild(rankPopup);
-
-        for (const venue of venues) {
-          rankPopup.appendChild(
-            createManualVenueMenuItem(doc, win, venue, abbrCounts),
-          );
+    const { groups, abbrCounts } = browseData;
+    for (const kind of kindOrder) {
+      const categoryMap = groups.get(kind);
+      if (!categoryMap) continue;
+      const kindPopup = appendMenuSubmenu(doc, browse.popup, getVenueKindLabel(kind)).popup;
+      const categories = [...categoryMap.entries()].sort(([a], [b]) => a.localeCompare(b, "zh-CN"));
+      for (const [category, rankMap] of categories) {
+        const categoryPopup = appendMenuSubmenu(doc, kindPopup, category).popup;
+        for (const rank of rankOrder) {
+          const venues = rankMap.get(rank);
+          if (!venues?.length) continue;
+          const rankPopup = appendMenuSubmenu(doc, categoryPopup, `CCF ${rank}`).popup;
+          for (const venue of venues) {
+            const label = (abbrCounts.get(venue.abbr) || 0) > 1
+              ? `${venue.abbr} - ${venue.fullName}`
+              : venue.abbr;
+            const item = appendMenuItem(doc, rankPopup, label, () => {
+              const items = getSelectedRegularItems(win);
+              if (!items.length) alertUser(win, text.noSelection);
+              else if (canChangeClassification(win)) setManualVenue(win, items, venue);
+            });
+            item.setAttribute("tooltiptext", venue.fullName);
+          }
         }
-        categoryPopup.appendChild(rankMenu);
       }
-      kindPopup.appendChild(categoryMenu);
     }
-    browsePopup.appendChild(kindMenu);
-  }
-
-  popup.appendChild(browse);
-}
-
-function updateRefreshMenuState(cancelItem: Element, refreshItems: Element[]) {
-  const isRefreshing = Boolean(activeRefreshJob);
-  setMenuItemDisabled(cancelItem, !isRefreshing);
-  for (const item of refreshItems) {
-    setMenuItemDisabled(item, isRefreshing);
-  }
-}
-
-function updateCASRefreshMenuState(cancelItem: Element, refreshItems: Element[]) {
-  const isRefreshing = Boolean(activeCASRefreshJob);
-  setMenuItemDisabled(cancelItem, !isRefreshing);
-  for (const item of refreshItems) {
-    setMenuItemDisabled(item, isRefreshing);
-  }
-}
-
-function appendTaskMenuSection(
-  doc: Document,
-  win: _ZoteroTypes.MainWindow,
-  popup: Element,
-) {
-  const taskPopup = appendMenuSubmenu(doc, popup, text.taskGroup);
-  const cancelWarmup = appendMenuItem(doc, taskPopup, text.cancelWarmup, () => {
-    cancelBackgroundWarmup();
+    built = true;
   });
-  appendMenuItem(doc, taskPopup, text.initialization, () =>
-    openSettingsFromMenu(win),
+  return browse.menu;
+}
+
+function appendRankingMenu(doc: Document, win: Window, root: Element, ranking: Ranking) {
+  const isCCF = ranking === "CCF";
+  const { popup } = appendMenuSubmenu(doc, root, isCCF ? text.ccfGroup : text.casGroup);
+  const rankings = [ranking];
+  const replaceCachedStates = () => void refreshSelected(win, { rankings, replaceCachedStates: true });
+  const refresh = appendMenuItem(doc, popup, text.refresh, () =>
+    void refreshSelected(win, { rankings }),
   );
-  const cancelInitializationItem = appendMenuItem(
-    doc,
-    taskPopup,
-    text.cancelInitialization,
-    () => {
-      cancelInitialization();
-    },
+  const pending = appendMenuItem(doc, popup, isCCF ? text.ccfPending : text.casPending, () =>
+    void refreshSelected(win, { rankings, pendingOnly: true }),
   );
-  taskPopup.addEventListener("popupshowing", () => {
-    setMenuItemDisabled(cancelWarmup, !isBackgroundWarmupRunning());
-    setMenuItemDisabled(cancelInitializationItem, !isInitializationRunning());
+  const clear = appendMenuItem(doc, popup, text.clearAndRefresh, replaceCachedStates);
+  const cancel = appendMenuItem(doc, popup, text.cancelRefresh, () => cancelActiveRefresh(ranking));
+
+  popup.appendChild(doc.createXULElement("menuseparator"));
+  appendMenuItem(doc, popup, text.diagnostics, () => void showDiagnostics(win, ranking));
+  const manual = appendMenuItem(doc, popup, isCCF ? text.manualCCF : text.manualCAS, () => {
+    if (isCCF) void selectManualVenue(win);
+    else void selectManualCASJournal(win);
+  });
+  const manualAction = isCCF
+    ? appendBrowseMenu(doc, win, popup)
+    : appendMenuItem(doc, popup, text.markCASNone, () => markSelectedCASNone(win));
+
+  popup.appendChild(doc.createXULElement("menuseparator"));
+  const ignore = appendMenuItem(doc, popup, text.ignore, () => ignoreSelected(win, ranking));
+  const restore = appendMenuItem(doc, popup, text.restore, replaceCachedStates);
+  onPopupShowing(popup, () => {
+    const busy = isRefreshBlocked();
+    const manualDisabled = busy || (!isCCF && !getSelectedRegularItems(win).some(isCASApplicableItem));
+    for (const item of [refresh, pending, clear, restore]) setMenuItemDisabled(item, busy);
+    for (const item of [manual, manualAction, ignore]) setMenuItemDisabled(item, manualDisabled);
+    setMenuItemDisabled(cancel, !canCancelRefresh(ranking));
   });
 }
 
-function appendCCFMenuSection(
-  doc: Document,
-  win: _ZoteroTypes.MainWindow,
-  popup: Element,
-) {
-  const ccfPopup = appendMenuSubmenu(doc, popup, text.ccfGroup);
-  const refresh = appendMenuItem(doc, ccfPopup, ccfMenuLabels.refresh, () =>
-    void refreshSelectedItems(win),
+function appendPluginMenuSections(doc: Document, win: Window, popup: Element) {
+  const refresh = appendMenuItem(doc, popup, text.combinedRefresh, () =>
+    void refreshSelected(win, { rankings: bothRankings }),
   );
-  const refreshUnknownNone = appendMenuItem(
-    doc,
-    ccfPopup,
-    ccfMenuLabels.refreshUnknownNone,
-    () => void refreshSelectedUnknownNoneItems(win),
+  const pending = appendMenuItem(doc, popup, text.combinedPending, () =>
+    void refreshSelected(win, { rankings: bothRankings, pendingOnly: true }),
   );
-  const clearAndRefresh = appendMenuItem(
-    doc,
-    ccfPopup,
-    ccfMenuLabels.clearAndRefresh,
-    () => void clearSelectedCacheAndRefresh(win),
-  );
-  const cancelRefresh = appendMenuItem(
-    doc,
-    ccfPopup,
-    ccfMenuLabels.cancelRefresh,
-    () => cancelActiveRefresh(win),
-  );
-  ccfPopup.addEventListener("popupshowing", () =>
-    updateRefreshMenuState(cancelRefresh, [
-      refresh,
-      refreshUnknownNone,
-      clearAndRefresh,
-    ]),
-  );
-
-  ccfPopup.appendChild(doc.createXULElement("menuseparator"));
-  appendMenuItem(doc, ccfPopup, ccfMenuLabels.diagnostics, () =>
-    showSelectedDiagnostics(win),
-  );
-  appendMenuItem(doc, ccfPopup, ccfMenuLabels.manual, () =>
-    void selectManualVenue(win),
-  );
-  appendBrowseMenu(doc, win, ccfPopup, ccfMenuLabels.browse);
-
-  ccfPopup.appendChild(doc.createXULElement("menuseparator"));
-  appendMenuItem(doc, ccfPopup, ccfMenuLabels.ignore, () => {
-    const items = getSelectedRegularItems();
-    if (items.length === 0) {
-      alertUser(win, text.noSelection);
-      return;
+  popup.appendChild(doc.createXULElement("menuseparator"));
+  appendRankingMenu(doc, win, popup, "CCF");
+  appendRankingMenu(doc, win, popup, "CAS");
+  popup.appendChild(doc.createXULElement("menuseparator"));
+  const settings = appendMenuItem(doc, popup, text.settings, () => {
+    if (activeRefreshJob) {
+      alertUser(win, text.refreshAlreadyRunning);
+    } else if (!openPreferencesPane()) {
+      alertUser(win, "无法打开 CCF/CAS 设置，请查看 Zotero 错误日志。");
     }
-    ignoreItems(items);
-    refreshItemsView(items, "soft");
-    alertUser(win, text.ignoredDone(items.length));
   });
-  appendMenuItem(doc, ccfPopup, ccfMenuLabels.restore, () => {
-    const items = getSelectedRegularItems();
-    if (items.length === 0) {
-      alertUser(win, text.noSelection);
-      return;
-    }
-    clearItemStates(items);
-    refreshItemsView(items, "soft");
-    alertUser(win, text.restoredDone(items.length));
-  });
-}
 
-function appendCASRankingMenuSection(
-  doc: Document,
-  win: _ZoteroTypes.MainWindow,
-  popup: Element,
-) {
-  const casPopup = appendMenuSubmenu(doc, popup, text.casGroup);
-  const refresh = appendMenuItem(doc, casPopup, casMenuLabels.refresh, () =>
-    void refreshSelectedCASItems(win),
-  );
-  const refreshUnknownNone = appendMenuItem(
-    doc,
-    casPopup,
-    casMenuLabels.refreshUnknownNone,
-    () => void refreshSelectedCASUnknownNoneItems(win),
-  );
-  const clearAndRefresh = appendMenuItem(
-    doc,
-    casPopup,
-    casMenuLabels.clearAndRefresh,
-    () => void clearSelectedCASCacheAndRefresh(win),
-  );
-  const cancelRefresh = appendMenuItem(
-    doc,
-    casPopup,
-    casMenuLabels.cancelRefresh,
-    () => cancelActiveCASRefresh(win),
-  );
-  casPopup.addEventListener("popupshowing", () =>
-    updateCASRefreshMenuState(cancelRefresh, [
-      refresh,
-      refreshUnknownNone,
-      clearAndRefresh,
-    ]),
-  );
-
-  casPopup.appendChild(doc.createXULElement("menuseparator"));
-  appendMenuItem(doc, casPopup, casMenuLabels.diagnostics, () =>
-    void showSelectedCASDiagnostics(win),
-  );
-  appendMenuItem(doc, casPopup, casMenuLabels.manual, () =>
-    void selectManualCASJournal(win),
-  );
-  appendMenuItem(doc, casPopup, casMenuLabels.markNone, () =>
-    markSelectedCASNone(win),
-  );
-
-  casPopup.appendChild(doc.createXULElement("menuseparator"));
-  appendMenuItem(doc, casPopup, casMenuLabels.ignore, () => {
-    const items = getSelectedRegularItems();
-    if (items.length === 0) {
-      alertUser(win, text.noSelection);
-      return;
-    }
-    ignoreCASItems(items);
-    refreshItemsView(items, "soft");
-    alertUser(win, casText.ignoredDone(items.length));
-  });
-  appendMenuItem(doc, casPopup, casMenuLabels.restore, () => {
-    const items = getSelectedRegularItems();
-    if (items.length === 0) {
-      alertUser(win, text.noSelection);
-      return;
-    }
-    clearCASItemStates(items);
-    refreshItemsView(items, "soft");
-    alertUser(win, casText.restoredDone(items.length));
+  const tasks = appendMenuSubmenu(doc, popup, text.taskGroup);
+  const cancelRefresh = appendMenuItem(doc, tasks.popup, text.cancelRefresh, () => cancelActiveRefresh());
+  const cancelInit = appendMenuItem(doc, tasks.popup, text.cancelInitialization, cancelInitialization);
+  const cancelWarmup = appendMenuItem(doc, tasks.popup, text.cancelWarmup, cancelBackgroundWarmup);
+  const updateTasks = () => {
+    const canCancel = canCancelRefresh();
+    const initializing = isInitializationRunning();
+    const preparing = isBackgroundWarmupRunning();
+    setMenuItemDisabled(cancelRefresh, !canCancel);
+    setMenuItemDisabled(cancelInit, !initializing);
+    setMenuItemDisabled(cancelWarmup, !preparing);
+    setMenuItemDisabled(tasks.menu, !canCancel && !initializing && !preparing);
+  };
+  onPopupShowing(tasks.popup, updateTasks);
+  onPopupShowing(popup, () => {
+    const busy = isRefreshBlocked();
+    for (const item of [refresh, pending]) setMenuItemDisabled(item, busy);
+    setMenuItemDisabled(settings, Boolean(activeRefreshJob));
+    updateTasks();
   });
 }
 
-function appendPluginMenuSections(
-  doc: Document,
-  win: _ZoteroTypes.MainWindow,
-  popup: Element,
-) {
-  appendTaskMenuSection(doc, win, popup);
-  appendCCFMenuSection(doc, win, popup);
-  appendCASRankingMenuSection(doc, win, popup);
+function removeMenu(doc: Document, id: string) {
+  for (const menu of doc.querySelectorAll(`#${id}`)) menu.remove();
 }
 
-export function registerRightClickMenu(win: _ZoteroTypes.MainWindow) {
+export function unregisterMenus(win: Window): void {
+  removeMenu(win.document, ITEM_MENU_ID);
+  removeMenu(win.document, TOOLS_MENU_ID);
+}
+
+function registerMenu(win: Window, parent: Element, id: string) {
   const doc = win.document;
-  const menu = doc.getElementById("zotero-itemmenu");
-  if (!menu || doc.getElementById("ccf-for-zotero-menu")) return;
-
-  const root = doc.createXULElement("menu");
-  root.setAttribute("id", "ccf-for-zotero-menu");
-  root.setAttribute("label", text.root);
-  applyPluginMenuIcon(root);
-
-  const popup = doc.createXULElement("menupopup");
-  root.appendChild(popup);
+  const { menu, popup } = appendMenuSubmenu(doc, parent, text.root);
+  menu.setAttribute("id", id);
+  menu.setAttribute("class", "menu-iconic");
+  menu.setAttribute("image", PLUGIN_MENU_ICON);
   appendPluginMenuSections(doc, win, popup);
-
-  menu.appendChild(root);
 }
 
-export function registerToolsMenu(win: _ZoteroTypes.MainWindow) {
+export function registerRightClickMenu(win: Window) {
   const doc = win.document;
-  if (doc.getElementById("ccf-for-zotero-tools-menu")) return;
+  removeMenu(doc, ITEM_MENU_ID);
+  const parent = doc.getElementById("zotero-itemmenu");
+  if (parent) registerMenu(win, parent, ITEM_MENU_ID);
+}
 
-  const toolsPopup =
-    doc.getElementById("menu_ToolsPopup") ||
-    doc.getElementById("tools-menu-popup");
-  if (!toolsPopup) {
-    ztoolkit.log("Could not find Zotero Tools menu for CCF controls");
-    return;
-  }
-
-  const root = doc.createXULElement("menu");
-  root.setAttribute("id", "ccf-for-zotero-tools-menu");
-  root.setAttribute("label", text.root);
-  applyPluginMenuIcon(root);
-
-  const popup = doc.createXULElement("menupopup");
-  root.appendChild(popup);
-  appendPluginMenuSections(doc, win, popup);
-
-  toolsPopup.appendChild(root);
+export function registerToolsMenu(win: Window) {
+  const doc = win.document;
+  removeMenu(doc, TOOLS_MENU_ID);
+  const parent = doc.getElementById("menu_ToolsPopup") || doc.getElementById("tools-menu-popup");
+  if (parent) registerMenu(win, parent, TOOLS_MENU_ID);
+  else ztoolkit.log("Could not find Zotero Tools menu for CCF controls");
 }

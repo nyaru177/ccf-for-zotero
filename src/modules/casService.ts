@@ -5,7 +5,7 @@ import {
   hasBundledCASSnapshot,
   ensureCASCatalog,
 } from "./casCatalog";
-import { getCASMatcherVersion, matchCASItem } from "./casMatcher";
+import { getCASMatcherVersion, matchCASCandidates } from "./casMatcher";
 import { CASItemState, CASMatchResult } from "./casTypes";
 import {
   getCASItemKey,
@@ -13,7 +13,11 @@ import {
   saveCASMatchResult,
   saveCASMatchResults,
 } from "./casStorage";
-import { getJournalInputFingerprint } from "./journalIdentity";
+import {
+  getJournalInputFingerprint,
+  isCASApplicableItem,
+  resolveJournalIdentityCandidates,
+} from "./journalIdentity";
 
 export interface GetCASDisplayStateOptions {
   computeIfMissing?: boolean;
@@ -30,6 +34,7 @@ export interface RefreshCASItemsOptions {
   ) => void | Promise<void>;
   shouldCancel?: () => boolean;
   saveBatchSize?: number;
+  preserveManual?: boolean;
 }
 
 export interface RefreshCASItemsResult {
@@ -55,8 +60,6 @@ export interface FilterCASItemsByDisplayStatusResult {
   total: number;
   cancelled: boolean;
 }
-
-const journalItemTypes = new Set(["journalArticle"]);
 
 function makeNotApplicableResult(): CASMatchResult {
   return {
@@ -89,15 +92,19 @@ function makeUnknownWithoutComputeResult(): CASMatchResult {
 }
 
 export function resolveCASItem(item: Zotero.Item): CASMatchResult {
-  if (!journalItemTypes.has(item.itemType || "")) {
+  if (!isCASApplicableItem(item)) {
     return makeNotApplicableResult();
   }
 
+  return resolveApplicableCASItem(item);
+}
+
+function resolveApplicableCASItem(item: Zotero.Item): CASMatchResult {
   if (!hasBundledCASSnapshot()) {
     return makeDataMissingResult();
   }
 
-  return matchCASItem(item, getCASIndex());
+  return matchCASCandidates(resolveJournalIdentityCandidates(item), getCASIndex());
 }
 
 function toCASItemState(
@@ -122,15 +129,15 @@ export function getCASDisplayState(
   item: Zotero.Item,
   options: GetCASDisplayStateOptions = {},
 ): CASItemState {
+  if (!isCASApplicableItem(item)) {
+    return toCASItemState(item, makeNotApplicableResult(), options);
+  }
+
   const stored = getStoredCASState(item, getCASCatalogVersion(), {
     validateInputFingerprint: options.validateInputFingerprint,
   });
   if (stored) {
     return stored;
-  }
-
-  if (!journalItemTypes.has(item.itemType || "")) {
-    return toCASItemState(item, makeNotApplicableResult(), options);
   }
 
   if (!hasBundledCASSnapshot()) {
@@ -141,13 +148,12 @@ export function getCASDisplayState(
     return toCASItemState(item, makeUnknownWithoutComputeResult(), options);
   }
 
-  return toCASItemState(item, resolveCASItem(item), options);
+  return toCASItemState(item, resolveApplicableCASItem(item), options);
 }
 
 /**
- * Keep CAS column rendering independent from the full journal matcher and
- * its large index. The background warm-up and explicit refresh paths do the
- * actual matching.
+ * Check CAS applicability and use the cache without loading the catalog or
+ * running the full journal matcher on the column path.
  */
 export function getCASColumnDisplayState(item: Zotero.Item): CASItemState {
   return getCASDisplayState(item, {
@@ -213,33 +219,43 @@ export async function refreshCASItems(
 ): Promise<RefreshCASItemsResult> {
   await ensureCASCatalog();
   const entries: Array<{ item: Zotero.Item; result: CASMatchResult }> = [];
-  let pendingSave: Array<{ item: Zotero.Item; result: CASMatchResult }> = [];
+  let pendingSave: Parameters<typeof saveCASMatchResults>[0] = [];
+  const catalogVersion = getCASCatalogVersion();
   const total = items.length;
   const saveBatchSize = Math.max(options.saveBatchSize || total || 1, 1);
+  const preserveManual = options.preserveManual !== false;
+  let processed = 0;
 
   for (let index = 0; index < items.length; index++) {
     if (options.shouldCancel?.()) break;
 
     const item = items[index];
+    processed = index + 1;
+    if (
+      preserveManual &&
+      getStoredCASState(item, catalogVersion, { validateInputFingerprint: false })
+        ?.source === "manual"
+    ) continue;
+
     const result = resolveCASItem(item);
     const entry = { item, result };
     entries.push(entry);
-    pendingSave.push(entry);
+    pendingSave.push({ ...entry, inputFingerprint: getJournalInputFingerprint(item) });
 
     if (pendingSave.length >= saveBatchSize) {
-      saveCASMatchResults(pendingSave, getCASCatalogVersion());
+      saveCASMatchResults(pendingSave, catalogVersion, preserveManual);
       pendingSave = [];
     }
 
-    await options.onProgress?.(entries.length, total, item, result);
+    await options.onProgress?.(processed, total, item, result);
   }
 
-  saveCASMatchResults(pendingSave, getCASCatalogVersion());
+  saveCASMatchResults(pendingSave, catalogVersion, preserveManual);
 
   return {
     entries,
-    processed: entries.length,
+    processed,
     total,
-    cancelled: entries.length < total || Boolean(options.shouldCancel?.()),
+    cancelled: processed < total || Boolean(options.shouldCancel?.()),
   };
 }

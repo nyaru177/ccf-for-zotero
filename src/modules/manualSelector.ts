@@ -1,4 +1,17 @@
+import {
+  bindSelectorResults,
+  createHtmlElement,
+  mountSelectorStyles,
+  selectorHost,
+} from "./manualSelectorDialog";
 import { getVenues } from "./matcher";
+import type { DialogData } from "zotero-plugin-toolkit";
+import {
+  normalizeSelectorText,
+  prepareSelectorQuery,
+  scoreSelectorField,
+  SelectorQuery,
+} from "./selectorSearch";
 import { CCFKind, CCFRank, CCFVenue, MatchResult } from "./types";
 
 export interface VenueSearchFilters {
@@ -10,6 +23,7 @@ export interface VenueSearchFilters {
 export interface VenueSearchOption {
   venue: CCFVenue;
   score: number;
+  exactMatch: boolean;
 }
 
 const kindLabels: Record<CCFKind, string> = {
@@ -66,118 +80,41 @@ const categorySearchAliases: Record<string, string[]> = {
   ],
 };
 
-function normalizeSearchText(value: string): string {
-  return value
-    .toLowerCase()
-    .replace(/&/g, " and ")
-    .replace(/[^a-z0-9+\-/\s\u4e00-\u9fff]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function normalizeAbbr(value: string): string {
-  return value
-    .toUpperCase()
-    .replace(/[^A-Z0-9+\-/\s]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function compactSearchText(value: string): string {
-  return normalizeSearchText(value).replace(/\s+/g, "");
-}
-
-function isOrderedSubsequence(needle: string, haystack: string): boolean {
-  if (!needle) return true;
-  let index = 0;
-  for (const char of haystack) {
-    if (char === needle[index]) index += 1;
-    if (index === needle.length) return true;
-  }
-  return false;
-}
-
-function tokenMatchesText(token: string, text: string): boolean {
-  if (text.includes(token)) return true;
-  return token.length >= 3 && isOrderedSubsequence(token, text);
-}
-
-function venueKey(venue: CCFVenue): string {
-  return `${venue.kind}::${venue.abbr}::${venue.fullName}`;
-}
-
-function venueTextPool(venue: CCFVenue): string[] {
+function venueCategoryFields(venue: CCFVenue): string[] {
   return [
-    venue.abbr,
-    venue.fullName,
     venue.category,
     kindLabels[venue.kind],
     venue.kind,
     venue.rank,
     `CCF ${venue.rank}`,
     ...(categorySearchAliases[venue.category] || []),
-    ...(venue.aliases || []),
   ];
 }
 
-function optionScore(venue: CCFVenue, query: string): number {
-  const normalizedQuery = normalizeSearchText(query);
-  const queryAbbr = normalizeAbbr(query);
-  const queryTokens = normalizedQuery.split(" ").filter(Boolean);
-  const compactNormalizedQuery = compactSearchText(query);
-
-  if (!normalizedQuery && !queryAbbr) {
-    return 300 - rankOrder[venue.rank] * 20 + (venue.kind === "conference" ? 4 : 0);
-  }
-
-  let score = 0;
-  const normalizedAbbr = normalizeAbbr(venue.abbr);
-  const compactAbbr = normalizedAbbr.replace(/\s+/g, "");
-  const compactQuery = queryAbbr.replace(/\s+/g, "");
-
-  if (queryAbbr && normalizedAbbr === queryAbbr) score += 1200;
-  if (compactQuery && compactAbbr === compactQuery) score += 1100;
-  if (queryAbbr && normalizedAbbr.startsWith(queryAbbr)) score += 850;
-  if (
-    compactNormalizedQuery.length >= 3 &&
-    compactAbbr.includes(compactNormalizedQuery.toUpperCase())
-  ) {
-    score += 780;
-  }
-
-  for (const raw of venueTextPool(venue)) {
-    const text = normalizeSearchText(raw);
-    const abbrText = normalizeAbbr(raw);
-    const compactText = text.replace(/\s+/g, "");
-    if (!text && !abbrText) continue;
-
-    if (normalizedQuery && text === normalizedQuery) score += 1000;
-    if (queryAbbr && abbrText === queryAbbr) score += 950;
-    if (normalizedQuery && text.startsWith(normalizedQuery)) score += 700;
-    if (normalizedQuery && text.includes(normalizedQuery)) score += 520;
+function venueSearchScore(venue: CCFVenue, query: SelectorQuery): number {
+  const names = [venue.abbr, venue.fullName, ...(venue.aliases || [])]
+    .map(normalizeSelectorText);
+  for (const [index, text] of names.entries()) {
     if (
-      compactNormalizedQuery.length >= 3 &&
-      compactText.includes(compactNormalizedQuery)
+      text === query.text ||
+      (query.compact.length >= 3 && text.replaceAll(" ", "") === query.compact)
     ) {
-      score += 480;
-    }
-
-    if (
-      queryTokens.length > 1 &&
-      queryTokens.every((token) => tokenMatchesText(token, compactText))
-    ) {
-      score += 460;
-    } else if (
-      queryTokens.length === 1 &&
-      tokenMatchesText(queryTokens[0], compactText)
-    ) {
-      score += 160;
+      return index === 0 ? 1200 : 1100;
     }
   }
 
-  if (venue.category.includes(query.trim())) score += 360;
-  score += 30 - rankOrder[venue.rank] * 10;
-  return score;
+  let matchScore = 0;
+  for (const name of names) {
+    const nameScore = scoreSelectorField(name, query);
+    if (nameScore > 0) matchScore = Math.max(matchScore, nameScore + 220);
+  }
+  for (const field of venueCategoryFields(venue)) {
+    matchScore = Math.max(
+      matchScore,
+      scoreSelectorField(normalizeSelectorText(field), query),
+    );
+  }
+  return matchScore;
 }
 
 function compareVenues(a: CCFVenue, b: CCFVenue): number {
@@ -205,13 +142,29 @@ export function searchVenueOptions(
   limit = 30,
 ): VenueSearchOption[] {
   const trimmedQuery = query.trim();
+  const search = prepareSelectorQuery(trimmedQuery);
+  if (trimmedQuery && !search.text) return [];
+
   return getVenues()
     .filter((venue) => !filters.kind || venue.kind === filters.kind)
     .filter((venue) => !filters.rank || venue.rank === filters.rank)
     .filter((venue) => !filters.category || venue.category === filters.category)
-    .map((venue) => ({ venue, score: optionScore(venue, trimmedQuery) }))
-    .filter((option) => !trimmedQuery || option.score > 30)
-    .sort((a, b) => b.score - a.score || compareVenues(a.venue, b.venue))
+    .flatMap((venue) => {
+      if (!trimmedQuery) {
+        const score =
+          300 - rankOrder[venue.rank] * 20 + (venue.kind === "conference" ? 4 : 0);
+        return [{ venue, score, exactMatch: false }];
+      }
+      const matchScore = venueSearchScore(venue, search);
+      if (matchScore === 0) return [];
+      return [{ venue, score: matchScore, exactMatch: matchScore >= 1100 }];
+    })
+    .sort(
+      (a, b) =>
+        b.score - a.score ||
+        (trimmedQuery ? rankOrder[a.venue.rank] - rankOrder[b.venue.rank] : 0) ||
+        compareVenues(a.venue, b.venue),
+    )
     .slice(0, limit);
 }
 
@@ -251,25 +204,15 @@ export function groupVenuesForBrowse() {
   return groups;
 }
 
-const XHTML_NS = "http://www.w3.org/1999/xhtml";
-
-function createHtmlElement<T extends HTMLElement>(
-  doc: Document,
-  tagName: string,
-): T {
-  return doc.createElementNS(XHTML_NS, tagName) as T;
-}
-
-function buildSelectorHtml() {
-  return `
-    <style>
+const selectorStyles = `
       .ccf-selector {
         box-sizing: border-box;
         display: flex;
         flex-direction: column;
         gap: 9px;
         width: 100%;
-        height: 520px;
+        flex: 1 1 auto;
+        height: 100%;
         min-width: 0;
         min-height: 0;
         padding: 12px;
@@ -283,6 +226,8 @@ function buildSelectorHtml() {
         box-sizing: border-box;
         width: 100%;
         height: 34px;
+        min-width: 0;
+        flex: 0 0 auto;
         border: 1px solid #cfd6df;
         border-radius: 6px;
         padding: 5px 9px;
@@ -293,16 +238,20 @@ function buildSelectorHtml() {
         line-height: 20px;
       }
       .ccf-filter-row {
-        display: grid;
-        grid-template-columns: minmax(110px, 145px) minmax(110px, 145px) minmax(220px, 1fr);
+        display: flex;
+        flex-wrap: wrap;
         gap: 8px;
+        width: 100%;
+        min-width: 0;
         position: relative;
         z-index: 30;
         flex: 0 0 auto;
       }
       .ccf-filter {
+        flex: 1 1 135px;
         position: relative;
         min-width: 0;
+        max-width: 100%;
       }
       .ccf-filter-trigger {
         box-sizing: border-box;
@@ -340,8 +289,7 @@ function buildSelectorHtml() {
         position: absolute;
         top: 38px;
         left: 0;
-        min-width: 100%;
-        max-width: min(560px, 90vw);
+        width: 100%;
         max-height: 260px;
         overflow: auto;
         z-index: 100;
@@ -356,10 +304,9 @@ function buildSelectorHtml() {
       .ccf-filter-option {
         box-sizing: border-box;
         padding: 7px 10px;
-        min-width: 170px;
         color: #1f2933;
         cursor: pointer;
-        white-space: nowrap;
+        overflow-wrap: anywhere;
       }
       .ccf-filter-option:hover,
       .ccf-filter-option.active {
@@ -368,12 +315,11 @@ function buildSelectorHtml() {
       .ccf-filter-group {
         box-sizing: border-box;
         padding: 7px 10px 4px;
-        min-width: 170px;
         color: #6b7280;
         font-size: 11px;
         font-weight: 700;
         cursor: default;
-        white-space: nowrap;
+        overflow-wrap: anywhere;
       }
       .ccf-result-meta {
         color: #52616b;
@@ -388,8 +334,9 @@ function buildSelectorHtml() {
       .ccf-result-list {
         border: 1px solid #d8dee6;
         border-radius: 6px;
-        flex: 1;
-        min-height: 0;
+        flex: 1 1 0;
+        min-height: 120px;
+        min-width: 0;
         overflow: auto;
         background: #fff;
       }
@@ -397,6 +344,8 @@ function buildSelectorHtml() {
         box-sizing: border-box;
         display: block;
         width: 100%;
+        min-width: 0;
+        max-width: 100%;
         border-bottom: 1px solid #edf0f4;
         background: #fff;
         color: #1f2933;
@@ -414,16 +363,22 @@ function buildSelectorHtml() {
       }
       .ccf-option-line {
         display: grid;
-        grid-template-columns: auto auto auto minmax(0, 1fr);
+        grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1.4fr);
         align-items: center;
         gap: 8px;
         min-width: 0;
         line-height: 20px;
+        max-width: 100%;
+      }
+      .ccf-option-line > *,
+      .ccf-option > * {
+        min-width: 0;
+        max-width: 100%;
       }
       .ccf-rank-pill {
         border-radius: 999px;
         padding: 1px 7px;
-        font-weight: 650;
+        font-weight: 600;
         line-height: 18px;
         white-space: nowrap;
       }
@@ -480,27 +435,21 @@ function buildSelectorHtml() {
         font-size: 12px;
         flex: 0 0 auto;
       }
-    </style>
-    <div id="ccf-selector-root" class="ccf-selector"></div>
-  `;
-}
+      @media (max-height: 420px) {
+        .ccf-result-list {
+          min-height: 0;
+        }
+      }
+`;
 
 export async function openManualVenueSelector(
   win: Window,
   initialQuery = "",
 ): Promise<CCFVenue | undefined> {
-  let selectedVenue: CCFVenue | undefined;
-  let currentOptions: VenueSearchOption[] = [];
-  const dialogData: any = {};
+  const dialogData: DialogData = {};
   const dialog = new ztoolkit.Dialog(1, 1);
-
-  function applySelection() {
-    if (!selectedVenue) return false;
-    dialogData.selectedVenue = selectedVenue;
-    dialogData._lastButtonId = "apply";
-    dialog.window.close();
-    return true;
-  }
+  let selectedVenue: CCFVenue | undefined;
+  let applySelection: (() => void) | undefined;
 
   dialogData.loadCallback = () => {
     const doc = dialog.window.document;
@@ -509,7 +458,7 @@ export async function openManualVenueSelector(
       return;
     }
 
-    root.textContent = "";
+    mountSelectorStyles(doc, root, selectorStyles);
 
     let kindFilter: "" | CCFKind = "";
     let rankFilter: "" | CCFRank = "";
@@ -719,47 +668,27 @@ export async function openManualVenueSelector(
     status.className = "ccf-dialog-status";
     root.appendChild(status);
 
-    const markSelection = () => {
-      const selectedKey = selectedVenue ? venueKey(selectedVenue) : "";
-      const rows = Array.from(
-        list.getElementsByClassName("ccf-option"),
-      ) as HTMLElement[];
-      for (const row of rows) {
-        row.classList.toggle("selected", row.dataset.venueKey === selectedKey);
-      }
-    };
-
-    render = () => {
-      const filters: VenueSearchFilters = {
-        kind: kindFilter,
-        rank: rankFilter,
-        category: categoryFilter,
-      };
-      currentOptions = searchVenueOptions(queryInput.value, filters, 40);
-      if (
-        !selectedVenue ||
-        !currentOptions.some((option) => venueKey(option.venue) === venueKey(selectedVenue!))
-      ) {
-        selectedVenue = currentOptions[0]?.venue;
-      }
-
-      list.textContent = "";
-      if (meta) {
-        meta.textContent = currentOptions.length
-          ? `显示 ${currentOptions.length} 个候选；单击选择，双击直接应用。`
-          : "没有候选，请换一个关键词或放宽筛选条件。";
-      }
-      if (status) status.textContent = "";
-
-      for (const option of currentOptions) {
-        const venue = option.venue;
+    const controls = bindSelectorResults({
+      win: dialog.window,
+      queryInput,
+      list,
+      meta,
+      status,
+      search(query) {
+        return searchVenueOptions(query, {
+          kind: kindFilter,
+          rank: rankFilter,
+          category: categoryFilter,
+        }, 40).map(({ venue, exactMatch }) => ({ value: venue, exactMatch }));
+      },
+      resultSummary: (count) => `显示 ${count} 个候选；单击选择，双击直接应用。`,
+      onApply(value) {
+        selectedVenue = value;
+        dialog.window.close();
+      },
+      renderOption(venue) {
         const row = createHtmlElement<HTMLDivElement>(doc, "div");
-        row.className =
-          "ccf-option" +
-          (selectedVenue && venueKey(selectedVenue) === venueKey(venue)
-            ? " selected"
-            : "");
-        row.dataset.venueKey = venueKey(venue);
+        row.className = "ccf-option";
         row.title = venue.fullName;
         row.setAttribute("role", "button");
         row.setAttribute("tabindex", "0");
@@ -800,77 +729,35 @@ export async function openManualVenueSelector(
 
         row.appendChild(line);
         row.appendChild(fullName);
-        row.addEventListener("click", () => {
-          selectedVenue = venue;
-          markSelection();
-        });
-        row.addEventListener("dblclick", () => {
-          selectedVenue = venue;
-          applySelection();
-        });
-        row.addEventListener("keydown", (event) => {
-          const keyboardEvent = event as KeyboardEvent;
-          if (keyboardEvent.key === "Enter" && applySelection()) {
-            keyboardEvent.preventDefault();
-          }
-          if (keyboardEvent.key === " ") {
-            keyboardEvent.preventDefault();
-            selectedVenue = venue;
-            markSelection();
-          }
-        });
-        list.appendChild(row);
-      }
-    };
-
-    queryInput.addEventListener("input", render);
+        return row;
+      },
+    });
+    render = controls.refresh;
+    applySelection = controls.apply;
+    dialogData.unloadCallback = controls.cancelPending;
     doc.addEventListener("click", (event) => {
       const target = event.target as Element | null;
       if (target?.closest?.(".ccf-filter")) return;
       closeFilterMenus();
     });
-    queryInput.addEventListener("keydown", (event) => {
-      const keyboardEvent = event as KeyboardEvent;
-      if (keyboardEvent.key === "Enter" && applySelection()) {
-        keyboardEvent.preventDefault();
-      }
-    });
-    render();
-    dialog.window.setTimeout(() => {
-      queryInput.focus();
-      queryInput.select();
-    }, 0);
   };
 
   dialog
     .setDialogData(dialogData)
-    .addCell(0, 0, {
-      tag: "div",
-      namespace: "html",
-      properties: { innerHTML: buildSelectorHtml() },
-    })
+    .addCell(0, 0, selectorHost("ccf-selector-root", "ccf-selector"))
     .addButton("取消", "cancel")
     .addButton("应用到所选条目", "apply", {
       noClose: true,
-      callback: () => {
-        if (!applySelection()) {
-          const status = dialog.window.document.getElementById(
-            "ccf-selector-status",
-          );
-          if (status) status.textContent = "请先选择一个 CCF 会议或期刊。";
-        }
-      },
+      callback: () => applySelection?.(),
     })
     .open("设置 CCF 来源", {
       centerscreen: true,
-      width: 740,
+      width: 780,
       height: 620,
       resizable: true,
       fitContent: false,
     });
 
   await dialogData.unloadLock?.promise;
-  return dialogData._lastButtonId === "apply"
-    ? (dialogData.selectedVenue as CCFVenue | undefined)
-    : undefined;
+  return selectedVenue;
 }

@@ -8,6 +8,8 @@ declare namespace _ZoteroTypes {
   interface Prefs {
     PluginPrefsMap: {
       "enable": boolean;
+      "autoClassifyNewItems": boolean;
+      "startupWarmupEnabled": boolean;
     };
   }
 }

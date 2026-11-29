@@ -1,11 +1,13 @@
 import ccfData from "../data/ccf-2026.json";
 import highQualityJournalData from "../data/ccf-high-quality-journals-2025.json";
+import { getPreprintPlatform, isFormalVenueCandidate } from "./venueResolver";
 import {
   CCFDataFile,
   CCFKind,
   CCFVenue,
   MatchResult,
   VenueCandidate,
+  VenueResolution,
 } from "./types";
 
 interface IndexedVenue {
@@ -23,7 +25,9 @@ const data: CCFDataFile = {
   source: `${internationalData.source}; ${chineseJournalData.source}`,
   venues: [...internationalData.venues, ...chineseJournalData.venues],
 };
-const MATCHER_VERSION = "0.1.16-cache-fingerprint";
+const MATCHER_VERSION = "0.1.17-venue-evidence";
+
+const journalTypes = /\b(journal|transactions|letters|annals|bulletin|magazine)\b/;
 
 const genericTokens = new Set([
   "acm",
@@ -354,8 +358,14 @@ function scoreVenue(
   candidate: string,
   normalizedCandidate: string,
   indexed: IndexedVenue,
+  explicitAbbrs: string[],
   kindHint?: CCFKind,
 ): number {
+  if (
+    !explicitAbbrSupportsVenue(explicitAbbrs, indexed) ||
+    candidateExplicitlyRejectsVenue(candidate, indexed)
+  ) return 0;
+
   let score = 0;
   const kindMismatch = Boolean(kindHint && indexed.venue.kind !== kindHint);
   const safeFullNameContainment = indexed.meaningfulTokens.size >= 3;
@@ -366,20 +376,8 @@ function scoreVenue(
     indexed.meaningfulTokens.size === 2 && fullNameWordCount >= 4
       ? indexed.meaningfulTokens.size
       : 3;
-  const explicitAbbrs = extractExplicitAbbrs(candidate);
-  const explicitAbbrConflict = !explicitAbbrSupportsVenue(
-    explicitAbbrs,
-    indexed,
-  );
   const broadMatchAllowed =
-    !kindMismatch &&
-    !explicitAbbrConflict &&
-    indexedVenueAllowsStrictMarkers(candidate, indexed) &&
-    !candidateExplicitlyRejectsVenue(candidate, indexed);
-
-  if (candidateExplicitlyRejectsVenue(candidate, indexed)) {
-    return 0;
-  }
+    !kindMismatch && indexedVenueAllowsStrictMarkers(candidate, indexed);
 
   if (kindHint && indexed.venue.kind === kindHint) {
     score += 120;
@@ -420,7 +418,12 @@ function scoreVenue(
       overlap += 1;
     }
   }
-  if (broadMatchAllowed && overlap >= requiredTokenOverlap) {
+  const candidateType = normalizedCandidate.match(journalTypes)?.[0];
+  const indexedType = indexed.normalizedFullName.match(journalTypes)?.[0];
+  const conflictingJournalType = indexed.venue.kind === "journal" &&
+    candidateType && candidateType !== indexedType &&
+    (indexedType || candidateType !== "journal");
+  if (broadMatchAllowed && !conflictingJournalType && overlap >= requiredTokenOverlap) {
     const precision = overlap / Math.max(tokens.size, 1);
     const recall = overlap / Math.max(indexed.meaningfulTokens.size, 1);
     const f1 = (2 * precision * recall) / Math.max(precision + recall, 0.01);
@@ -437,13 +440,15 @@ function scoreVenue(
 function pickBest(
   entries: IndexedVenue[],
   candidate: string,
+  explicitAbbrs: string[],
   kindHint?: CCFKind,
 ): IndexedVenue | undefined {
   const compatibleEntries = kindHint
     ? entries.filter((entry) => entry.venue.kind === kindHint)
     : entries;
   const allowedEntries = compatibleEntries.filter((entry) =>
-    candidateCanMatchIndexed(candidate, entry),
+    candidateCanMatchIndexed(candidate, entry) &&
+    explicitAbbrSupportsVenue(explicitAbbrs, entry),
   );
   if (allowedEntries.length === 0) return undefined;
   if (allowedEntries.length === 1) return allowedEntries[0];
@@ -452,7 +457,7 @@ function pickBest(
   return allowedEntries
     .map((entry) => ({
       entry,
-      score: scoreVenue(candidate, normalizedCandidate, entry, kindHint),
+      score: scoreVenue(candidate, normalizedCandidate, entry, explicitAbbrs, kindHint),
     }))
     .sort((a, b) => b.score - a.score)[0]?.entry;
 }
@@ -461,12 +466,13 @@ export function findVenue(
   value: string,
   kindHint?: CCFKind,
 ): MatchResult | undefined {
+  const explicitAbbrs = extractExplicitAbbrs(value);
   const stripped = stripBoilerplate(value);
   if (!stripped) return undefined;
 
   const queries = [stripped, ...deriveCanonicalVenueQueries(stripped)];
   for (const query of queries) {
-    const match = findVenueFromQuery(query, kindHint, stripped);
+    const match = findVenueFromQuery(query, explicitAbbrs, kindHint, stripped);
     if (match) return match;
   }
 
@@ -475,6 +481,7 @@ export function findVenue(
 
 function findVenueFromQuery(
   query: string,
+  explicitAbbrs: string[],
   kindHint: CCFKind | undefined,
   venueText: string,
 ): MatchResult | undefined {
@@ -485,7 +492,7 @@ function findVenueFromQuery(
   const abbr = normalizeAbbr(stripped);
 
   const exactAlias = abbr
-    ? pickBest(index.aliasMap.get(abbr) || [], stripped, kindHint)
+    ? pickBest(index.aliasMap.get(abbr) || [], stripped, explicitAbbrs, kindHint)
     : undefined;
   if (exactAlias) {
     return toMatchResult(exactAlias, venueText, 1, "精确简称/别名匹配");
@@ -495,6 +502,7 @@ function findVenueFromQuery(
     ? pickBest(
         index.aliasMap.get(abbr.replace(/\s+/g, "")) || [],
         stripped,
+        explicitAbbrs,
         kindHint,
       )
     : undefined;
@@ -505,6 +513,7 @@ function findVenueFromQuery(
   const exactTextAlias = pickBest(
     index.aliasMap.get(normalized) || [],
     stripped,
+    explicitAbbrs,
     kindHint,
   );
   if (exactTextAlias) {
@@ -514,6 +523,7 @@ function findVenueFromQuery(
   const exactFull = pickBest(
     index.fullNameMap.get(normalized) || [],
     stripped,
+    explicitAbbrs,
     kindHint,
   );
   if (exactFull) {
@@ -526,6 +536,7 @@ function findVenueFromQuery(
     const leadingAlias = pickBest(
       index.aliasMap.get(token) || [],
       stripped,
+      explicitAbbrs,
       kindHint,
     );
     if (leadingAlias) {
@@ -535,7 +546,7 @@ function findVenueFromQuery(
 
   let best: { entry: IndexedVenue; score: number } | undefined;
   for (const entry of index.indexed) {
-    const score = scoreVenue(stripped, normalized, entry, kindHint);
+    const score = scoreVenue(stripped, normalized, entry, explicitAbbrs, kindHint);
     if (!best || score > best.score) {
       best = { entry, score };
     }
@@ -556,8 +567,14 @@ function findVenueFromQuery(
 export function matchCandidates(
   candidates: VenueCandidate[],
   isPreprint: boolean,
+  resolution?: Pick<VenueResolution, "itemType" | "preprintPlatform">,
 ): MatchResult {
-  for (const candidate of candidates) {
+  const venueCandidates = candidates.filter((candidate) =>
+    !getPreprintPlatform(candidate.context || candidate.value),
+  );
+  const formalVenue = venueCandidates.find(isFormalVenueCandidate);
+  for (const candidate of venueCandidates) {
+    if (isPreprint && !formalVenue && candidate.field === "title") continue;
     const match = findVenue(candidate.value, candidate.kindHint);
     if (match) {
       if (!candidateSupportsAmbiguousBareAbbr(candidate, match)) {
@@ -579,17 +596,17 @@ export function matchCandidates(
     }
   }
 
-  if (isPreprint) {
+  if (isPreprint && (!formalVenue || resolution?.itemType === "preprint")) {
     return {
       status: "preprint",
       source: "auto",
-      venueText: "arXiv",
+      venueText: resolution ? resolution.preprintPlatform : "arXiv",
       confidence: 1,
       matchMethod: "预印本信号",
     };
   }
 
-  const firstVenue = candidates.find((candidate) => candidate.value.trim());
+  const firstVenue = formalVenue || venueCandidates.find((candidate) => candidate.value.trim());
   if (firstVenue) {
     return {
       status: "none",

@@ -1,10 +1,23 @@
 import {
+  bindSelectorResults,
+  createHtmlElement,
+  mountSelectorStyles,
+  selectorHost,
+} from "./manualSelectorDialog";
+import {
   ensureCASCatalog,
   getCASCatalog,
   getCASCatalogVersion,
 } from "./casCatalog";
 import { CASCatalog, CASJournal, CASMatchResult, CASZone } from "./casTypes";
-import { normalizeISSN, normalizeJournalTitle } from "./journalIdentity";
+import { normalizeISSN } from "./journalIdentity";
+import type { DialogData } from "zotero-plugin-toolkit";
+import {
+  normalizeSelectorText,
+  prepareSelectorQuery,
+  scoreSelectorField,
+  SelectorQuery,
+} from "./selectorSearch";
 
 export interface CASJournalSearchFilters {
   zone?: "" | CASZone;
@@ -16,22 +29,10 @@ export interface CASJournalSearchFilters {
 export interface CASJournalSearchOption {
   journal: CASJournal;
   score: number;
+  exactMatch: boolean;
 }
 
 type ZoneFilterText = "" | "1" | "2" | "3" | "4";
-
-function normalizeSearchText(value: string): string {
-  return value
-    .toLowerCase()
-    .replace(/&/g, " and ")
-    .replace(/[^a-z0-9+\-/\s\u4e00-\u9fff]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function compactText(value: string): string {
-  return normalizeSearchText(value).replace(/\s+/g, "");
-}
 
 function formatISSN(value: string): string {
   const normalized = normalizeISSN(value);
@@ -48,121 +49,131 @@ function getJournalISSNs(journal: CASJournal): string[] {
   ];
 }
 
-function journalTextPool(journal: CASJournal): string[] {
-  const major = journal.majorPlacements || [];
-  const minor = journal.minorPlacements || [];
-  return [
-    journal.title,
-    journal.titleZh || "",
-    journal.abbreviation || "",
-    ...(journal.aliases || []),
-    ...getJournalISSNs(journal),
-    ...getJournalISSNs(journal).map(formatISSN),
-    ...major.map((placement) => placement.category),
-    ...minor.map((placement) => placement.category),
-    ...major.map((placement) => `${placement.category} ${placement.zone}区`),
-    ...minor.map((placement) => `${placement.category} ${placement.zone}区`),
-    journal.isTop ? "top 顶级 top期刊" : "",
-    journal.isWarned ? "warned 预警 预警期刊" : "",
-  ].filter(Boolean);
+interface PrecomputedCASJournal {
+  journal: CASJournal;
+  titles: string[];
+  compactTitles: string[];
+  issns: Set<string>;
+  fields: string[];
+  zones: number;
+  browseScore: number;
+  tieBreaker: number;
 }
 
-function isOrderedSubsequence(needle: string, haystack: string): boolean {
-  if (!needle) return true;
-  let index = 0;
-  for (const char of haystack) {
-    if (char === needle[index]) index += 1;
-    if (index === needle.length) return true;
-  }
-  return false;
+interface PrecomputedCASCatalog {
+  journals: PrecomputedCASJournal[];
 }
 
-function tokenMatchesText(token: string, text: string): boolean {
-  if (text.includes(token)) return true;
-  return token.length >= 3 && isOrderedSubsequence(token, text);
-}
+const precomputedCatalogs = new WeakMap<CASCatalog, PrecomputedCASCatalog>();
+const INDEX_BATCH_SIZE = 1024;
 
-function journalSearchScore(journal: CASJournal, query: string): number {
-  const normalizedQuery = normalizeSearchText(query);
-  const normalizedTitleQuery = normalizeJournalTitle(query);
-  const normalizedISSNQuery = normalizeISSN(query);
-  const queryTokens = normalizedQuery.split(" ").filter(Boolean);
-  const compactQuery = compactText(query);
-
-  if (!normalizedQuery && !normalizedISSNQuery) {
-    const zones = [
-      ...(journal.majorPlacements || []).map((placement) => placement.zone),
-      ...(journal.minorPlacements || []).map((placement) => placement.zone),
-    ];
-    const bestZone = zones.length ? Math.min(...zones) : 4;
-    return 300 - bestZone * 20 + (journal.isTop ? 15 : 0);
-  }
-
-  let score = 0;
-
-  if (normalizedISSNQuery && getJournalISSNs(journal).includes(normalizedISSNQuery)) {
-    score += 1400;
-  }
-
-  const normalizedTitle = normalizeJournalTitle(journal.title);
-  const normalizedZhTitle = journal.titleZh
-    ? normalizeJournalTitle(journal.titleZh)
-    : "";
-  const normalizedAbbr = journal.abbreviation
-    ? normalizeJournalTitle(journal.abbreviation)
-    : "";
-
-  if (normalizedTitleQuery && normalizedTitle === normalizedTitleQuery) {
-    score += 1200;
-  }
-  if (normalizedTitleQuery && normalizedZhTitle === normalizedTitleQuery) {
-    score += 1150;
-  }
-  if (normalizedTitleQuery && normalizedAbbr === normalizedTitleQuery) {
-    score += 1100;
-  }
-
-  for (const raw of journalTextPool(journal)) {
-    const text = normalizeSearchText(raw);
-    const compact = text.replace(/\s+/g, "");
-    if (!text) continue;
-
-    if (normalizedQuery && text === normalizedQuery) score += 900;
-    if (normalizedQuery && text.startsWith(normalizedQuery)) score += 700;
-    if (normalizedQuery && text.includes(normalizedQuery)) score += 520;
-    if (compactQuery.length >= 3 && compact.includes(compactQuery)) score += 460;
-
-    if (
-      queryTokens.length > 1 &&
-      queryTokens.every((token) => tokenMatchesText(token, compact))
-    ) {
-      score += 420;
-    } else if (
-      queryTokens.length === 1 &&
-      tokenMatchesText(queryTokens[0], compact)
-    ) {
-      score += 130;
+function createCatalogPrecomputer(catalog: CASCatalog) {
+  // Category and flag text recur throughout the catalog.
+  const normalizedFields = new Map<string, string>();
+  const normalize = (value: string) => {
+    let text = normalizedFields.get(value);
+    if (text === undefined) {
+      text = normalizeSelectorText(value);
+      normalizedFields.set(value, text);
     }
-  }
+    return text;
+  };
 
-  const bestMajorZone = journal.majorPlacements?.[0]?.zone || 4;
-  score += 40 - bestMajorZone * 10 + (journal.isTop ? 12 : 0);
-  return score;
-}
-
-function matchesFilters(
-  journal: CASJournal,
-  filters: CASJournalSearchFilters,
-): boolean {
-  if (filters.zone) {
-    const allPlacements = [
+  function precomputeJournal(journal: CASJournal): PrecomputedCASJournal {
+    const titles = [
+      journal.title,
+      journal.titleZh || "",
+      journal.abbreviation || "",
+      ...(journal.aliases || []),
+    ].map(normalize);
+    const issns = getJournalISSNs(journal);
+    const placements = [
       ...(journal.majorPlacements || []),
       ...(journal.minorPlacements || []),
     ];
-    if (!allPlacements.some((placement) => placement.zone === filters.zone)) {
-      return false;
+    let zones = 0;
+    let bestZone = 4;
+    for (const { zone } of placements) {
+      zones |= 1 << zone;
+      bestZone = Math.min(bestZone, zone);
+    }
+    const bestMajorZone = journal.majorPlacements?.[0]?.zone || 4;
+    return {
+      journal,
+      titles,
+      compactTitles: titles.map((title) => title.replaceAll(" ", "")),
+      issns: new Set(issns),
+      fields: [...new Set([
+        ...titles,
+        ...issns,
+        ...issns.map((issn) => `${issn.slice(0, 4)} ${issn.slice(4)}`.toLowerCase()),
+        ...placements.flatMap(({ category, zone }) => [
+          normalize(category),
+          normalize(`${category} ${zone}区`),
+        ]),
+        journal.isTop ? "top 顶级 top期刊" : "",
+        journal.isWarned ? "warned 预警 预警期刊" : "",
+      ])].filter(Boolean),
+      zones,
+      browseScore: 300 - bestZone * 20 + (journal.isTop ? 15 : 0),
+      tieBreaker: 40 - bestMajorZone * 10 + (journal.isTop ? 12 : 0),
+    };
+  }
+
+  const journals: PrecomputedCASJournal[] = [];
+  return (batchSize: number) => {
+    const end = Math.min(journals.length + batchSize, catalog.journals.length);
+    for (let index = journals.length; index < end; index++) {
+      journals.push(precomputeJournal(catalog.journals[index]));
+    }
+    if (end < catalog.journals.length) return;
+    journals.sort(
+      (a, b) => b.browseScore - a.browseScore || compareCASJournals(a.journal, b.journal),
+    );
+    const precomputed = { journals };
+    precomputedCatalogs.set(catalog, precomputed);
+    return precomputed;
+  };
+}
+
+async function prepareSelectorCatalog(catalog: CASCatalog): Promise<void> {
+  if (precomputedCatalogs.has(catalog)) return;
+  const precompute = createCatalogPrecomputer(catalog);
+  while (!precomputedCatalogs.has(catalog) && !precompute(INDEX_BATCH_SIZE)) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  }
+}
+
+function journalSearchScore(
+  entry: PrecomputedCASJournal,
+  query: SelectorQuery,
+  issnQuery: string | undefined,
+): number {
+  if (issnQuery && entry.issns.has(issnQuery)) return 1400;
+
+  for (let i = 0; i < entry.titles.length; i++) {
+    if (
+      entry.titles[i] === query.text ||
+      (query.compact.length >= 3 && entry.compactTitles[i] === query.compact)
+    ) {
+      return [1250, 1200, 1150][i] ?? 1100;
     }
   }
+
+  let matchScore = 0;
+  for (const field of entry.fields) {
+    matchScore = Math.max(matchScore, scoreSelectorField(field, query));
+  }
+  return matchScore;
+}
+
+function matchesFilters(
+  { journal, zones }: PrecomputedCASJournal,
+  filters: CASJournalSearchFilters,
+): boolean {
+  if (filters.zone && !(zones & (1 << filters.zone))) return false;
+  if (filters.flag === "top" && !journal.isTop) return false;
+  if (filters.flag === "warned" && !journal.isWarned) return false;
   if (
     filters.majorCategory &&
     !journal.majorPlacements?.some(
@@ -179,8 +190,6 @@ function matchesFilters(
   ) {
     return false;
   }
-  if (filters.flag === "top" && !journal.isTop) return false;
-  if (filters.flag === "warned" && !journal.isWarned) return false;
   return true;
 }
 
@@ -219,16 +228,45 @@ export function searchCASJournalOptions(
   limit = 40,
   catalog: CASCatalog = getCASCatalog(),
 ): CASJournalSearchOption[] {
+  if (limit === 0) return [];
   const trimmedQuery = query.trim();
-  return catalog.journals
-    .filter((journal) => matchesFilters(journal, filters))
-    .map((journal) => ({
-      journal,
-      score: journalSearchScore(journal, trimmedQuery),
-    }))
-    .filter((option) => !trimmedQuery || option.score > 30)
-    .sort((a, b) => b.score - a.score || compareCASJournals(a.journal, b.journal))
-    .slice(0, limit);
+  const search = prepareSelectorQuery(trimmedQuery);
+  if (trimmedQuery && !search.text) return [];
+  const issnQuery = /^(?:(?:[ep]-?)?issn\s*:?\s*)?[0-9]{4}[- ]?[0-9]{3}[0-9x]$/i.test(
+    trimmedQuery,
+  )
+    ? normalizeISSN(trimmedQuery)
+    : undefined;
+  const options: Array<CASJournalSearchOption & { tieBreaker: number }> = [];
+  const precomputed = precomputedCatalogs.get(catalog) ??
+    createCatalogPrecomputer(catalog)(catalog.journals.length)!;
+  for (const entry of precomputed.journals) {
+    if (!matchesFilters(entry, filters)) continue;
+    const matchScore = trimmedQuery
+      ? journalSearchScore(entry, search, issnQuery)
+      : entry.browseScore;
+    if (matchScore === 0) continue;
+    options.push({
+      journal: entry.journal,
+      score: matchScore,
+      exactMatch: Boolean(trimmedQuery) && matchScore >= 1100,
+      tieBreaker: entry.tieBreaker,
+    });
+    if (!trimmedQuery && options.length === limit) break;
+  }
+  if (trimmedQuery) {
+    options.sort(
+      (a, b) =>
+        b.score - a.score ||
+        b.tieBreaker - a.tieBreaker ||
+        compareCASJournals(a.journal, b.journal),
+    );
+  }
+  return options.slice(0, limit).map(({ journal, score, exactMatch }) => ({
+    journal,
+    score,
+    exactMatch,
+  }));
 }
 
 export function casJournalToManualResult(
@@ -259,29 +297,15 @@ function primaryCASLabel(journal: CASJournal): string {
   return placement ? `CAS ${placement.zone}区` : "CAS";
 }
 
-function journalKey(journal: CASJournal): string {
-  return `${journal.key}::${journal.title}`;
-}
-
-const XHTML_NS = "http://www.w3.org/1999/xhtml";
-
-function createHtmlElement<T extends HTMLElement>(
-  doc: Document,
-  tagName: string,
-): T {
-  return doc.createElementNS(XHTML_NS, tagName) as T;
-}
-
-function buildCASSelectorHtml() {
-  return `
-    <style>
+const selectorStyles = `
       .cas-selector {
         box-sizing: border-box;
         display: flex;
         flex-direction: column;
         gap: 9px;
         width: 100%;
-        height: 540px;
+        flex: 1 1 auto;
+        height: 100%;
         min-width: 0;
         min-height: 0;
         padding: 12px;
@@ -295,6 +319,8 @@ function buildCASSelectorHtml() {
         box-sizing: border-box;
         width: 100%;
         height: 34px;
+        min-width: 0;
+        flex: 0 0 auto;
         border: 1px solid #cfd6df;
         border-radius: 6px;
         padding: 5px 9px;
@@ -305,16 +331,20 @@ function buildCASSelectorHtml() {
         line-height: 20px;
       }
       .cas-filter-row {
-        display: grid;
-        grid-template-columns: 110px minmax(150px, 1fr) minmax(170px, 1.2fr) 110px;
+        display: flex;
+        flex-wrap: wrap;
         gap: 8px;
+        width: 100%;
+        min-width: 0;
         position: relative;
         z-index: 30;
         flex: 0 0 auto;
       }
       .cas-filter {
+        flex: 1 1 135px;
         position: relative;
         min-width: 0;
+        max-width: 100%;
       }
       .cas-filter-trigger {
         box-sizing: border-box;
@@ -352,8 +382,7 @@ function buildCASSelectorHtml() {
         position: absolute;
         top: 38px;
         left: 0;
-        min-width: 100%;
-        max-width: min(620px, 90vw);
+        width: 100%;
         max-height: 260px;
         overflow: auto;
         z-index: 100;
@@ -368,10 +397,9 @@ function buildCASSelectorHtml() {
       .cas-filter-option {
         box-sizing: border-box;
         padding: 7px 10px;
-        min-width: 170px;
         color: #1f2933;
         cursor: pointer;
-        white-space: nowrap;
+        overflow-wrap: anywhere;
       }
       .cas-filter-option:hover,
       .cas-filter-option.active {
@@ -391,8 +419,9 @@ function buildCASSelectorHtml() {
       .cas-result-list {
         border: 1px solid #d8dee6;
         border-radius: 6px;
-        flex: 1;
-        min-height: 0;
+        flex: 1 1 0;
+        min-height: 120px;
+        min-width: 0;
         overflow: auto;
         background: #fff;
       }
@@ -400,6 +429,8 @@ function buildCASSelectorHtml() {
         box-sizing: border-box;
         display: block;
         width: 100%;
+        min-width: 0;
+        max-width: 100%;
         border-bottom: 1px solid #edf0f4;
         background: #fff;
         color: #1f2933;
@@ -417,16 +448,22 @@ function buildCASSelectorHtml() {
       }
       .cas-option-line {
         display: grid;
-        grid-template-columns: auto minmax(90px, auto) minmax(0, 1fr);
+        grid-template-columns: max-content minmax(0, 1fr) minmax(0, 1.4fr);
         align-items: center;
         gap: 8px;
         min-width: 0;
         line-height: 20px;
+        max-width: 100%;
+      }
+      .cas-option-line > *,
+      .cas-option > * {
+        min-width: 0;
+        max-width: 100%;
       }
       .cas-zone-pill {
         border-radius: 999px;
         padding: 1px 7px;
-        font-weight: 650;
+        font-weight: 600;
         line-height: 18px;
         white-space: nowrap;
         background: #e0f2fe;
@@ -453,36 +490,30 @@ function buildCASSelectorHtml() {
         font-size: 12px;
         line-height: 18px;
       }
-    </style>
-    <div id="cas-selector-root" class="cas-selector"></div>
-  `;
-}
+      @media (max-height: 420px) {
+        .cas-result-list {
+          min-height: 0;
+        }
+      }
+`;
 
 export async function openManualCASJournalSelector(
   win: Window,
   initialQuery = "",
 ): Promise<CASJournal | undefined> {
-  await ensureCASCatalog();
-  let selectedJournal: CASJournal | undefined;
-  let currentOptions: CASJournalSearchOption[] = [];
-  const dialogData: any = {};
+  const catalog = await ensureCASCatalog();
+  await prepareSelectorCatalog(catalog);
+  const dialogData: DialogData = {};
   const dialog = new ztoolkit.Dialog(1, 1);
-
-  function applySelection() {
-    if (!selectedJournal) return false;
-    dialogData.selectedJournal = selectedJournal;
-    dialogData._lastButtonId = "apply";
-    dialog.window.close();
-    return true;
-  }
+  let selectedJournal: CASJournal | undefined;
+  let applySelection: (() => void) | undefined;
 
   dialogData.loadCallback = () => {
-    const catalog = getCASCatalog();
     const doc = dialog.window.document;
     const root = doc.getElementById("cas-selector-root") as HTMLElement | null;
     if (!root) return;
 
-    root.textContent = "";
+    mountSelectorStyles(doc, root, selectorStyles);
 
     let zoneFilter: "" | CASZone = "";
     let majorCategoryFilter = "";
@@ -597,6 +628,7 @@ export async function openManualCASJournalSelector(
     }
 
     const queryInput = createHtmlElement<HTMLInputElement>(doc, "input");
+    queryInput.id = "cas-selector-query";
     queryInput.type = "search";
     queryInput.value = initialQuery;
     queryInput.placeholder = "搜索 CAS 期刊：输入 ISSN、简称、全称或分类";
@@ -690,53 +722,28 @@ export async function openManualCASJournalSelector(
     status.className = "cas-dialog-status";
     root.appendChild(status);
 
-    const markSelection = () => {
-      const selectedKey = selectedJournal ? journalKey(selectedJournal) : "";
-      const rows = Array.from(
-        list.getElementsByClassName("cas-option"),
-      ) as HTMLElement[];
-      for (const row of rows) {
-        row.classList.toggle("selected", row.dataset.journalKey === selectedKey);
-      }
-    };
-
-    render = () => {
-      currentOptions = searchCASJournalOptions(
-        queryInput.value,
-        {
+    const controls = bindSelectorResults({
+      win: dialog.window,
+      queryInput,
+      list,
+      meta,
+      status,
+      search(query) {
+        return searchCASJournalOptions(query, {
           zone: zoneFilter,
           majorCategory: majorCategoryFilter,
           minorCategory: minorCategoryFilter,
           flag: flagFilter,
-        },
-        50,
-        catalog,
-      );
-
-      if (
-        !selectedJournal ||
-        !currentOptions.some(
-          (option) => journalKey(option.journal) === journalKey(selectedJournal!),
-        )
-      ) {
-        selectedJournal = currentOptions[0]?.journal;
-      }
-
-      list.textContent = "";
-      meta.textContent = currentOptions.length
-        ? `显示 ${currentOptions.length} 本候选期刊；单击选择，双击直接应用。`
-        : "没有候选，请换一个关键词或放宽筛选条件。";
-      status.textContent = "";
-
-      for (const option of currentOptions) {
-        const journal = option.journal;
+        }, 50, catalog).map(({ journal, exactMatch }) => ({ value: journal, exactMatch }));
+      },
+      resultSummary: (count) => `显示 ${count} 本候选期刊；单击选择，双击直接应用。`,
+      onApply(value) {
+        selectedJournal = value;
+        dialog.window.close();
+      },
+      renderOption(journal) {
         const row = createHtmlElement<HTMLDivElement>(doc, "div");
-        row.className =
-          "cas-option" +
-          (selectedJournal && journalKey(selectedJournal) === journalKey(journal)
-            ? " selected"
-            : "");
-        row.dataset.journalKey = journalKey(journal);
+        row.className = "cas-option";
         row.title = journal.title;
         row.setAttribute("role", "button");
         row.setAttribute("tabindex", "0");
@@ -754,13 +761,14 @@ export async function openManualCASJournalSelector(
         abbr.textContent = journal.abbreviation || journal.title;
         line.appendChild(abbr);
 
+        const firstISSN = getJournalISSNs(journal)[0];
         const metaText = createHtmlElement<HTMLSpanElement>(doc, "span");
         metaText.className = "cas-journal-meta";
         metaText.textContent = [
           journal.majorPlacements?.[0]?.category,
           journal.isTop ? "Top" : "",
           journal.isWarned ? "预警" : "",
-          getJournalISSNs(journal)[0] ? formatISSN(getJournalISSNs(journal)[0]) : "",
+          firstISSN ? formatISSN(firstISSN) : "",
         ]
           .filter(Boolean)
           .join(" · ");
@@ -778,77 +786,35 @@ export async function openManualCASJournalSelector(
 
         row.appendChild(line);
         row.appendChild(fullName);
-        row.addEventListener("click", () => {
-          selectedJournal = journal;
-          markSelection();
-        });
-        row.addEventListener("dblclick", () => {
-          selectedJournal = journal;
-          applySelection();
-        });
-        row.addEventListener("keydown", (event) => {
-          const keyboardEvent = event as KeyboardEvent;
-          if (keyboardEvent.key === "Enter" && applySelection()) {
-            keyboardEvent.preventDefault();
-          }
-          if (keyboardEvent.key === " ") {
-            keyboardEvent.preventDefault();
-            selectedJournal = journal;
-            markSelection();
-          }
-        });
-        list.appendChild(row);
-      }
-    };
-
-    queryInput.addEventListener("input", render);
+        return row;
+      },
+    });
+    render = controls.refresh;
+    applySelection = controls.apply;
+    dialogData.unloadCallback = controls.cancelPending;
     doc.addEventListener("click", (event) => {
       const target = event.target as Element | null;
       if (target?.closest?.(".cas-filter")) return;
       closeFilterMenus();
     });
-    queryInput.addEventListener("keydown", (event) => {
-      const keyboardEvent = event as KeyboardEvent;
-      if (keyboardEvent.key === "Enter" && applySelection()) {
-        keyboardEvent.preventDefault();
-      }
-    });
-    render();
-    dialog.window.setTimeout(() => {
-      queryInput.focus();
-      queryInput.select();
-    }, 0);
   };
 
   dialog
     .setDialogData(dialogData)
-    .addCell(0, 0, {
-      tag: "div",
-      namespace: "html",
-      properties: { innerHTML: buildCASSelectorHtml() },
-    })
+    .addCell(0, 0, selectorHost("cas-selector-root", "cas-selector"))
     .addButton("取消", "cancel")
     .addButton("应用到所选条目", "apply", {
       noClose: true,
-      callback: () => {
-        if (!applySelection()) {
-          const status = dialog.window.document.querySelector(
-            ".cas-dialog-status",
-          );
-          if (status) status.textContent = "请先选择一本 CAS 期刊。";
-        }
-      },
+      callback: () => applySelection?.(),
     })
     .open("设置 CAS 期刊分区", {
       centerscreen: true,
-      width: 820,
-      height: 650,
+      width: 840,
+      height: 640,
       resizable: true,
       fitContent: false,
     });
 
   await dialogData.unloadLock?.promise;
-  return dialogData._lastButtonId === "apply"
-    ? (dialogData.selectedJournal as CASJournal | undefined)
-    : undefined;
+  return selectedJournal;
 }

@@ -1,15 +1,81 @@
 type RefreshTarget = Zotero.Item | string | number | undefined | null;
 
 const MAX_DIRECT_ROW_LOOKUPS = 250;
+const RANK_COLUMN_KEYS = ["ccfForZoteroRank", "ccfForZoteroCAS"];
 
-function callViewMethod(target: any, method: string): boolean {
+function getPaneFromWindow(win?: Window) {
+  const mainWindow = win as _ZoteroTypes.MainWindow | undefined;
+  return mainWindow?.ZoteroPane ?? mainWindow?.ZoteroPane_Local;
+}
+
+export function getWindowZoteroPane(win?: Window): ReturnType<typeof Zotero.getActiveZoteroPane> {
+  return getPaneFromWindow(win) ?? Zotero.getActiveZoteroPane?.();
+}
+
+function refreshOpenViews(win: Window | undefined, refresh: (itemsView: any) => boolean) {
+  const panes = new Set<ReturnType<typeof getWindowZoteroPane> | undefined>();
+  try {
+    if (win) {
+      panes.add(getWindowZoteroPane(win));
+    } else {
+      for (const mainWindow of Zotero.getMainWindows?.() ?? []) {
+        if (!mainWindow.closed) panes.add(getPaneFromWindow(mainWindow));
+      }
+    }
+  } catch (error) {
+    ztoolkit.log("Could not collect Zotero main window panes", error);
+  }
+  if (!win) {
+    try {
+      panes.add(Zotero.getActiveZoteroPane?.());
+    } catch (error) {
+      ztoolkit.log("Could not get the active Zotero pane", error);
+    }
+  }
+
+  let refreshed = false;
+  for (const pane of panes) {
+    try {
+      if (pane?.itemsView && refresh(pane.itemsView)) refreshed = true;
+    } catch (error) {
+      ztoolkit.log("Could not refresh Zotero item view", error);
+    }
+  }
+  return refreshed;
+}
+
+function callViewMethod(
+  target: any,
+  method: string,
+  args: unknown[] = [],
+  after?: () => void,
+): boolean {
   if (typeof target?.[method] !== "function") return false;
   try {
-    target[method]();
+    const result = target[method](...args);
+    if (result && typeof result.then === "function") {
+      void Promise.resolve(result)
+        .then(after)
+        .catch((error) => {
+          ztoolkit.log(`Could not refresh Zotero item view via ${method}`, error);
+        });
+    } else {
+      after?.();
+    }
     return true;
   } catch (error) {
     ztoolkit.log(`Could not refresh Zotero item view via ${method}`, error);
     return false;
+  }
+}
+
+function sortRankingColumn(itemsView: any, numericIDs?: number[]) {
+  const dataKey = itemsView._sortedColumn?.dataKey;
+  if (
+    typeof dataKey === "string" &&
+    RANK_COLUMN_KEYS.some((key) => dataKey.startsWith(key) || dataKey.endsWith(key))
+  ) {
+    callViewMethod(itemsView, "sort", [numericIDs]);
   }
 }
 
@@ -108,81 +174,79 @@ function collectTargetItemIDs(targets: RefreshTarget[]): Set<string> {
   return itemIDs;
 }
 
-export function invalidateItemRows(targets: RefreshTarget[]): boolean {
-  if (!targets.length) return false;
-  try {
-    const itemsView = Zotero.getActiveZoteroPane?.()?.itemsView as any;
-    const tree = itemsView?.tree || itemsView?._tree;
-    const itemIDs = collectTargetItemIDs(targets);
-    if (itemIDs.size === 0) return false;
-
-    if (itemIDs.size > MAX_DIRECT_ROW_LOOKUPS) {
-      if (invalidateVisibleRowsByID(itemsView, tree, itemIDs)) return true;
-      return [
-        callViewMethod(tree, "invalidate"),
-        callViewMethod(itemsView, "invalidate"),
-      ].some(Boolean);
-    }
-
-    let refreshed = false;
-
-    for (const itemID of itemIDs) {
-      const rowIndex = getRowIndexByItemID(itemsView, itemID);
-      if (rowIndex === undefined) continue;
-
-      if (typeof tree?.invalidateRow === "function") {
-        tree.invalidateRow(rowIndex);
-        refreshed = true;
-      } else if (typeof itemsView?.invalidateRow === "function") {
-        itemsView.invalidateRow(rowIndex);
-        refreshed = true;
-      }
-    }
-
-    return refreshed;
-  } catch (error) {
-    ztoolkit.log("Could not invalidate Zotero item rows", error);
-    return false;
+function repaintItemRows(itemsView: any, itemIDs: Set<string>): boolean {
+  const tree = itemsView.tree ?? itemsView._tree;
+  if (itemIDs.size > MAX_DIRECT_ROW_LOOKUPS) {
+    return (
+      invalidateVisibleRowsByID(itemsView, tree, itemIDs) ||
+      callViewMethod(tree, "invalidate") ||
+      callViewMethod(itemsView, "invalidate")
+    );
   }
+
+  let refreshed = false;
+  for (const itemID of itemIDs) {
+    const rowIndex = getRowIndexByItemID(itemsView, itemID);
+    if (rowIndex === undefined) continue;
+    if (
+      callViewMethod(tree, "invalidateRow", [rowIndex]) ||
+      callViewMethod(itemsView, "invalidateRow", [rowIndex])
+    ) {
+      refreshed = true;
+    }
+  }
+  return refreshed;
 }
 
-export function softRefreshItemsView(targets: RefreshTarget[] = []): boolean {
-  if (invalidateItemRows(targets)) return true;
+export function invalidateItemRows(targets: RefreshTarget[], win?: Window): boolean {
+  const itemIDs = collectTargetItemIDs(targets);
+  if (!itemIDs.size) return false;
+  const numericIDs = [...new Set([...itemIDs].filter((id) => /^\d+$/.test(id)).map(Number))]
+    .filter((id) => Number.isSafeInteger(id) && id > 0);
+  return refreshOpenViews(win, (itemsView) => {
+    const cacheCleared = callViewMethod(itemsView, "invalidateRowCache", [numericIDs]);
+    const refreshed = repaintItemRows(itemsView, itemIDs);
+    if (cacheCleared && refreshed && numericIDs.length) {
+      sortRankingColumn(itemsView, numericIDs);
+    }
+    return refreshed;
+  });
+}
 
-  if (targets.length > 0) {
-    return false;
-  }
+function repaintFullView(itemsView: any): boolean {
+  return (
+    callViewMethod(itemsView.tree, "invalidate") ||
+    callViewMethod(itemsView._tree, "invalidate") ||
+    callViewMethod(itemsView, "invalidate")
+  );
+}
 
-  try {
-    const itemsView = Zotero.getActiveZoteroPane?.()?.itemsView as any;
-    return [
-      callViewMethod(itemsView?.tree, "invalidate"),
-      callViewMethod(itemsView?._tree, "invalidate"),
-    ].some(Boolean);
-  } catch (error) {
-    ztoolkit.log("Could not soft-refresh Zotero item view", error);
-    return false;
-  }
+export function softRefreshItemsView(targets: RefreshTarget[] = [], win?: Window): boolean {
+  if (targets.length) return invalidateItemRows(targets, win);
+  return refreshOpenViews(win, (itemsView) => {
+    const cacheCleared = callViewMethod(itemsView, "invalidateRowCache", [true]);
+    const refreshed = repaintFullView(itemsView);
+    if (cacheCleared && refreshed) sortRankingColumn(itemsView);
+    return refreshed;
+  });
 }
 
 export function refreshItemsViewAndMaintainSelection(
   targets: RefreshTarget[] = [],
+  win?: Window,
 ): boolean {
-  if (invalidateItemRows(targets)) return true;
-
-  if (targets.length > 0) {
-    return false;
-  }
-
-  try {
-    const itemsView = Zotero.getActiveZoteroPane?.()?.itemsView as any;
-    if (callViewMethod(itemsView, "refreshAndMaintainSelection")) return true;
-    if (callViewMethod(itemsView, "refresh")) return true;
-    return softRefreshItemsView();
-  } catch (error) {
-    ztoolkit.log("Could not refresh Zotero item view", error);
-    return false;
-  }
+  if (targets.length) return invalidateItemRows(targets, win);
+  return refreshOpenViews(win, (itemsView) => {
+    const cacheCleared = callViewMethod(itemsView, "invalidateRowCache", [true]);
+    const sort = cacheCleared ? () => sortRankingColumn(itemsView) : undefined;
+    if (
+      callViewMethod(itemsView, "refreshAndMaintainSelection", [], sort) ||
+      callViewMethod(itemsView, "refresh", [], sort)
+    ) return true;
+    const refreshed = repaintFullView(itemsView);
+    if (refreshed) sort?.();
+    return refreshed;
+  });
 }
 
 export function getActiveViewIdentity(): string {

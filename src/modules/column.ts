@@ -94,7 +94,7 @@ export function formatColumnDataForState(state: ItemRankState): string {
     return packColumnData(getSortKey(state, display), display, title);
   }
   if (state.status === "preprint") {
-    display = "Preprint | arXiv";
+    display = state.venueText ? `Preprint | ${state.venueText}` : "Preprint";
   } else if (state.status === "unknown") {
     display = "Unknown";
   } else if (state.status === "none") {
@@ -131,7 +131,7 @@ function getBadgeColors(text: string) {
   if (text.startsWith("CCF T3 |")) {
     return { background: "#fef3c7", color: "#92400e", border: "#fde68a" };
   }
-  if (text.startsWith("Preprint |")) {
+  if (text === "Preprint" || text.startsWith("Preprint |")) {
     return { background: "#edf0f4", color: "#52616b", border: "#d4dae2" };
   }
   if (text.startsWith("CCF None |")) {
@@ -141,15 +141,20 @@ function getBadgeColors(text: string) {
 }
 
 export async function registerCCFColumn() {
-  await Zotero.ItemTreeManager.registerColumns({
+  return Zotero.ItemTreeManager.registerColumns({
     pluginID: config.addonID,
     dataKey,
     label: "CCF",
     width: "130",
     zoteroPersist: ["width", "hidden", "sortDirection"],
     dataProvider: (item: Zotero.Item) => {
-      if (!item || item.isAttachment() || item.isNote()) return "";
       try {
+        if (
+          !item ||
+          (typeof item.isRegularItem === "function" && !item.isRegularItem()) ||
+          item.isAttachment?.() ||
+          item.isNote?.()
+        ) return "";
         return formatColumnDataForState(getColumnDisplayState(item));
       } catch (error) {
         ztoolkit.log("CCF column dataProvider failed", error);

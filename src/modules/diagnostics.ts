@@ -1,6 +1,9 @@
-import { matchCandidates } from "./matcher";
+import { formatColumnDataForState, unpackColumnData } from "./column";
+import { getCatalogVersion, matchCandidates } from "./matcher";
 import { formatNonCcfVenueText } from "./nonCcfAliases";
-import { MatchResult, VenueCandidate } from "./types";
+import { getColumnDisplayState } from "./rankService";
+import { getCachedRankState } from "./storage";
+import { ItemRankState, MatchResult, VenueCandidate } from "./types";
 import { resolveVenueCandidates } from "./venueResolver";
 
 const inspectedFields = [
@@ -12,6 +15,9 @@ const inspectedFields = [
   "seriesTitle",
   "DOI",
   "url",
+  "archiveID",
+  "repository",
+  "libraryCatalog",
   "extra",
 ];
 
@@ -21,6 +27,8 @@ export interface ItemDiagnostics {
   candidates: VenueCandidate[];
   isPreprint: boolean;
   result: MatchResult;
+  cachedState?: ItemRankState;
+  columnState: ItemRankState;
 }
 
 function getField(item: Zotero.Item, field: string): string {
@@ -69,8 +77,8 @@ function formatResult(result: MatchResult): string {
 
   if (result.status === "preprint") {
     return [
-      "结果：Preprint | arXiv",
-      `来源文本：${result.venueText || "arXiv"}`,
+      result.venueText ? `结果：Preprint | ${result.venueText}` : "结果：Preprint",
+      ...(result.venueText ? [`来源文本：${result.venueText}`] : []),
       ...formatEvidence(result),
       `置信度：${formatConfidence(result)}`,
     ].join("\n");
@@ -96,7 +104,7 @@ function explainResult(diagnostics: ItemDiagnostics): string {
   }
 
   if (diagnostics.result.status === "preprint") {
-    return "原因：检测到 arXiv/preprint 信号，且没有更强的正式 venue 候选。";
+    return "原因：检测到预印本条目类型或预印本平台线索。";
   }
 
   if (diagnostics.result.rank?.startsWith("T")) {
@@ -115,8 +123,15 @@ export function getItemDiagnostics(item: Zotero.Item): ItemDiagnostics {
       .filter((entry) => entry.value),
     candidates: resolution.candidates,
     isPreprint: resolution.isPreprint,
-    result: matchCandidates(resolution.candidates, resolution.isPreprint),
+    result: matchCandidates(resolution.candidates, resolution.isPreprint, resolution),
+    cachedState: getCachedRankState(item),
+    columnState: getColumnDisplayState(item),
   };
+}
+
+function formatState(state: ItemRankState): string {
+  const display = unpackColumnData(formatColumnDataForState(state)).display;
+  return `${display || "空白"}（${state.status}，来源 ${state.source}，目录版本 ${state.catalogVersion || "未知"}）`;
 }
 
 export function formatItemDiagnostics(item: Zotero.Item): string {
@@ -150,8 +165,23 @@ export function formatItemDiagnostics(item: Zotero.Item): string {
     lines.push("- 无候选 venue");
   }
 
-  lines.push("", "最终判定：", formatResult(diagnostics.result));
+  const { cachedState, columnState, result } = diagnostics;
+  lines.push(
+    "",
+    `当前缓存状态：${cachedState ? formatState(cachedState) : "无缓存"}`,
+    `当前列显示：${formatState(columnState)}`,
+    "",
+    `即时重算（来源 ${result.source}，目录版本 ${getCatalogVersion()}）`,
+    "最终判定：",
+    formatResult(result),
+  );
   lines.push("", explainResult(diagnostics));
+  const freshState = { ...result, itemKey: columnState.itemKey, updatedAt: columnState.updatedAt };
+  const displayed = unpackColumnData(formatColumnDataForState(columnState)).display;
+  const recomputed = unpackColumnData(formatColumnDataForState(freshState)).display;
+  if (columnState.status !== result.status || displayed !== recomputed) {
+    lines.push("", "提示：当前列显示与即时重算结果不一致。");
+  }
 
   return lines.join("\n");
 }

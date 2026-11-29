@@ -1,5 +1,5 @@
 import { hasBundledCASSnapshot } from "./casCatalog";
-import { isInitializationRunning } from "./initialization";
+import { isClassificationRunning } from "./classificationTask";
 import {
   hasCachedCASState,
   refreshCASItems,
@@ -9,6 +9,7 @@ import {
   refreshItemsRank,
 } from "./rankService";
 import { getActiveViewIdentity, softRefreshItemsView } from "./viewRefresh";
+import { getStartupWarmupEnabled } from "./pluginPrefs";
 
 const STARTUP_WARMUP_LIMIT = 80;
 const WARMUP_SAVE_BATCH_SIZE = 25;
@@ -30,6 +31,7 @@ interface BackgroundWarmupJob {
 
 let nextWarmupJobID = 1;
 let activeWarmupJob: BackgroundWarmupJob | undefined;
+let activeWarmupPromise: Promise<void> | undefined;
 let warmupStarted = false;
 let warmupGeneration = 0;
 
@@ -206,7 +208,6 @@ function refreshWarmupView(items: Zotero.Item[]) {
 
 async function runWarmup(win: Window, job: BackgroundWarmupJob) {
   if (!isCurrentJob(job)) return;
-  if (isInitializationRunning()) return;
   const candidates = collectWarmupItems();
   const ccfItems = candidates.filter((item) => !hasCachedRankState(item));
   const casItems = hasBundledCASSnapshot()
@@ -290,13 +291,24 @@ export function cancelBackgroundWarmup(): boolean {
   return true;
 }
 
+export function stopBackgroundWarmup(): Promise<void> | undefined {
+  cancelBackgroundWarmup();
+  return activeWarmupPromise;
+}
+
 export function startBackgroundWarmup(win: Window) {
-  if (warmupStarted || activeWarmupJob || isInitializationRunning()) return;
+  if (
+    warmupStarted || activeWarmupJob || isClassificationRunning() ||
+    !getStartupWarmupEnabled()
+  ) return;
   warmupStarted = true;
   const generation = ++warmupGeneration;
 
   void delay(win, 350).then(async () => {
-    if (!warmupStarted || generation !== warmupGeneration) return;
+    if (
+      !warmupStarted || generation !== warmupGeneration ||
+      isClassificationRunning() || !getStartupWarmupEnabled()
+    ) return;
     const job: BackgroundWarmupJob = {
       id: nextWarmupJobID++,
       cancelRequested: false,
@@ -308,12 +320,15 @@ export function startBackgroundWarmup(win: Window) {
       lastViewRefreshAt: Date.now(),
     };
     activeWarmupJob = job;
-    try {
-      await runWarmup(win, job);
-    } catch (error) {
+    const promise = runWarmup(win, job).catch((error) => {
       ztoolkit.log("CCF/CAS background warmup failed", error);
+    });
+    activeWarmupPromise = promise;
+    try {
+      await promise;
     } finally {
       if (activeWarmupJob?.id === job.id) activeWarmupJob = undefined;
+      if (activeWarmupPromise === promise) activeWarmupPromise = undefined;
     }
   });
 }

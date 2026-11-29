@@ -1,5 +1,5 @@
 import { getCatalogVersion, getMatcherVersion, matchCandidates } from "./matcher";
-import { resolveVenueCandidates } from "./venueResolver";
+import { getItemInputFingerprint, resolveVenueCandidates } from "./venueResolver";
 import {
   getItemKey,
   getStoredState,
@@ -22,6 +22,7 @@ export interface RefreshItemsRankOptions {
   ) => void | Promise<void>;
   shouldCancel?: () => boolean;
   saveBatchSize?: number;
+  preserveManual?: boolean;
 }
 
 export interface RefreshItemsRankResult {
@@ -50,7 +51,7 @@ export interface FilterItemsByDisplayStatusResult {
 
 export function resolveItemRank(item: Zotero.Item): MatchResult {
   const resolution = resolveVenueCandidates(item);
-  return matchCandidates(resolution.candidates, resolution.isPreprint);
+  return matchCandidates(resolution.candidates, resolution.isPreprint, resolution);
 }
 
 export function getDisplayState(
@@ -159,33 +160,41 @@ export async function refreshItemsRank(
   options: RefreshItemsRankOptions = {},
 ): Promise<RefreshItemsRankResult> {
   const entries: Array<{ item: Zotero.Item; result: MatchResult }> = [];
-  let pendingSave: Array<{ item: Zotero.Item; result: MatchResult }> = [];
+  let pendingSave: Parameters<typeof saveMatchResults>[0] = [];
   const total = items.length;
   const saveBatchSize = Math.max(options.saveBatchSize || total || 1, 1);
+  const preserveManual = options.preserveManual !== false;
+  let processed = 0;
 
   for (let index = 0; index < items.length; index++) {
     if (options.shouldCancel?.()) break;
 
     const item = items[index];
+    processed = index + 1;
+    if (
+      preserveManual &&
+      getStoredState(item, { validateInputFingerprint: false })?.source === "manual"
+    ) continue;
+
     const result = resolveItemRank(item);
     const entry = { item, result };
     entries.push(entry);
-    pendingSave.push(entry);
+    pendingSave.push({ ...entry, inputFingerprint: getItemInputFingerprint(item) });
 
     if (pendingSave.length >= saveBatchSize) {
-      saveMatchResults(pendingSave);
+      saveMatchResults(pendingSave, preserveManual);
       pendingSave = [];
     }
 
-    await options.onProgress?.(entries.length, total, item, result);
+    await options.onProgress?.(processed, total, item, result);
   }
 
-  saveMatchResults(pendingSave);
+  saveMatchResults(pendingSave, preserveManual);
 
   return {
     entries,
-    processed: entries.length,
+    processed,
     total,
-    cancelled: entries.length < total || Boolean(options.shouldCancel?.()),
+    cancelled: processed < total || Boolean(options.shouldCancel?.()),
   };
 }

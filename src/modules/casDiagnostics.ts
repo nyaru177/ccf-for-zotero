@@ -1,6 +1,8 @@
-import { getCASCatalogStatusText } from "./casCatalog";
-import { resolveCASItem } from "./casService";
-import { CASMatchResult, JournalIdentityCandidate } from "./casTypes";
+import { getCASCatalogStatusText, getCASCatalogVersion } from "./casCatalog";
+import { formatCASColumnDataForState, unpackCASColumnData } from "./casColumn";
+import { getCASColumnDisplayState, resolveCASItem } from "./casService";
+import { getCachedCASState } from "./casStorage";
+import { CASItemState, CASMatchResult, JournalIdentityCandidate } from "./casTypes";
 import { resolveJournalIdentityCandidates } from "./journalIdentity";
 
 const inspectedFields = [
@@ -18,6 +20,8 @@ export interface CASItemDiagnostics {
   fields: Array<{ field: string; value: string }>;
   candidates: JournalIdentityCandidate[];
   result: CASMatchResult;
+  cachedState?: CASItemState;
+  columnState: CASItemState;
 }
 
 function getField(item: Zotero.Item, field: string): string {
@@ -108,7 +112,7 @@ function explainResult(result: CASMatchResult): string {
     return "原因：没有足够的期刊身份线索。CAS 优先使用 ISSN，其次使用刊名全称/简称。";
   }
   if (result.status === "not-listed") {
-    return "原因：已识别为期刊，但未命中当前内置 CAS 快照。";
+    return "原因：已识别为期刊，但未能从当前内置 CAS 快照唯一确认分区。";
   }
   return "原因：条目期刊身份命中当前内置 CAS 快照。";
 }
@@ -121,7 +125,14 @@ export function getCASItemDiagnostics(item: Zotero.Item): CASItemDiagnostics {
       .filter((entry) => entry.value),
     candidates: resolveJournalIdentityCandidates(item),
     result: resolveCASItem(item),
+    cachedState: getCachedCASState(item),
+    columnState: getCASColumnDisplayState(item),
   };
+}
+
+function formatState(state: CASItemState): string {
+  const display = unpackCASColumnData(formatCASColumnDataForState(state)).display;
+  return `${display || "空白"}（${state.status}，来源 ${state.source}，目录版本 ${state.catalogVersion || "未知"}）`;
 }
 
 export function formatCASItemDiagnostics(item: Zotero.Item): string {
@@ -151,8 +162,24 @@ export function formatCASItemDiagnostics(item: Zotero.Item): string {
     lines.push("- 无候选期刊身份");
   }
 
-  lines.push("", "最终判定：", formatResult(diagnostics.result));
-  lines.push("", explainResult(diagnostics.result));
+  const { cachedState, columnState, result } = diagnostics;
+  lines.push(
+    "",
+    `当前缓存状态：${cachedState ? formatState(cachedState) : "无缓存"}`,
+    `当前列显示：${formatState(columnState)}`,
+    "",
+    `即时重算（来源 ${result.source}，目录版本 ${result.catalogVersion || getCASCatalogVersion()}）`,
+    "最终判定：",
+    formatResult(result),
+    "",
+    explainResult(result),
+  );
+  const freshState = { ...result, itemKey: columnState.itemKey, updatedAt: columnState.updatedAt };
+  const displayed = unpackCASColumnData(formatCASColumnDataForState(columnState)).display;
+  const recomputed = unpackCASColumnData(formatCASColumnDataForState(freshState)).display;
+  if (columnState.status !== result.status || displayed !== recomputed) {
+    lines.push("", "提示：当前列显示与即时重算结果不一致。");
+  }
 
   return lines.join("\n");
 }

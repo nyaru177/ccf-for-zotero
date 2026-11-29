@@ -1,5 +1,4 @@
 import { config } from "../../package.json";
-import { cancelBackgroundWarmup } from "./backgroundWarmup";
 import {
   cancelInitialization,
   getInitializationProgress,
@@ -13,6 +12,13 @@ import {
   isInitializationRunning,
   startInitialization,
 } from "./initialization";
+import type {
+  clearAutoCaches,
+  getCacheStatistics,
+  getCatalogInfo,
+  getPluginSettings,
+  updatePluginSettings,
+} from "./pluginPrefs";
 
 export const PREFERENCE_PANE_ID = config.addonRef + "-preferences";
 const PREFERENCE_PANE_SRC =
@@ -20,6 +26,11 @@ const PREFERENCE_PANE_SRC =
 const PREFERENCE_PANE_STYLESHEET =
   "chrome://" + config.addonRef + "/content/preferences.css";
 const PROGRESS_POLL_INTERVAL = 250;
+const IDLE_POLL_INTERVAL = 1000;
+const SETTING_CONTROLS = {
+  autoClassifyNewItems: "ccf-pref-auto-classify",
+  startupWarmupEnabled: "ccf-pref-startup-warmup",
+} as const;
 
 export interface InitializationPreferencesAPI {
   getInitializationState: typeof getInitializationState;
@@ -31,14 +42,17 @@ export interface InitializationPreferencesAPI {
   ) => Promise<InitializationOutcome>;
   cancelInitialization: typeof cancelInitialization;
   getSelectedInitializationItemCount: typeof getSelectedInitializationItemCount;
+  getPluginSettings: typeof getPluginSettings;
+  updatePluginSettings: typeof updatePluginSettings;
+  getCacheStatistics: typeof getCacheStatistics;
+  clearAutoCaches: typeof clearAutoCaches;
+  getCatalogInfo: typeof getCatalogInfo;
   openPreferences: () => Window | null;
 }
 
 interface ValueControl extends Element {
   value?: string;
   checked?: boolean;
-  disabled?: boolean;
-  max?: number;
 }
 
 let registeredPreferencePaneID: string | undefined;
@@ -136,16 +150,28 @@ function getControl(root: Element, id: string): ValueControl | null {
 }
 
 function setControlDisabled(root: Element, id: string, disabled: boolean) {
-  const control = getControl(root, id);
-  if (!control) return;
-  control.disabled = disabled;
-  if (disabled) control.setAttribute("disabled", "disabled");
-  else control.removeAttribute("disabled");
+  setAttribute(getControl(root, id), "disabled", disabled ? "disabled" : null);
+}
+
+function setAttribute(element: Element | null, name: string, value: string | null) {
+  if (!element || element.getAttribute(name) === value) return;
+  if (value === null) element.removeAttribute(name);
+  else element.setAttribute(name, value);
 }
 
 function setText(root: Element, id: string, value: string) {
   const element = getControl(root, id);
-  if (element) element.textContent = value;
+  if (element && element.textContent !== value) element.textContent = value;
+}
+
+function setValue(root: Element, id: string, value: string) {
+  const control = getControl(root, id);
+  if (control && control.value !== value) control.value = value;
+}
+
+function setChecked(root: Element, id: string, checked: boolean) {
+  const control = getControl(root, id);
+  if (control && control.checked !== checked) control.checked = checked;
 }
 
 function getControlValue(root: Element, id: string): string {
@@ -186,38 +212,19 @@ export function normalizeInitializationScope(
     : scope;
 }
 
-function setElementDisabled(element: ValueControl, disabled: boolean) {
-  element.disabled = disabled;
-  if (disabled) element.setAttribute("disabled", "disabled");
-  else element.removeAttribute("disabled");
-}
-
-function syncSelectedItemsScope(
-  root: Element,
+function getSelectedCount(
   api: InitializationPreferencesAPI,
   prefWindow: Window,
-) {
-  const option = getControl(root, "ccf-init-selected-items-option");
-  const scope = getControl(root, "ccf-init-scope");
-  if (!option || !scope) return;
-
-  let selectedCount = 0;
+): number {
   try {
-    selectedCount = Math.max(
+    return Math.max(
       0,
       Number(api.getSelectedInitializationItemCount(prefWindow)) || 0,
     );
   } catch (error) {
     log("Could not update selected-items initialization scope", error);
+    return 0;
   }
-
-  option.textContent = getInitializationScopeLabel(selectedCount);
-  setElementDisabled(option, selectedCount === 0);
-  const normalizedScope = normalizeInitializationScope(
-    String(scope.value || "current-collection") as InitializationScope,
-    selectedCount,
-  );
-  if (normalizedScope !== scope.value) scope.value = normalizedScope;
 }
 
 function readInitializationConfig(root: Element): InitializationConfig | undefined {
@@ -242,27 +249,19 @@ function applyLastConfiguration(
   prefWindow: Window,
 ) {
   try {
-    syncSelectedItemsScope(root, api, prefWindow);
     const state = api.getInitializationState();
-    const selectedCount = api.getSelectedInitializationItemCount(prefWindow);
     if (state.lastScope && isScope(state.lastScope)) {
-      const scope = getControl(root, "ccf-init-scope");
-      if (scope) {
-        scope.value = normalizeInitializationScope(
-          state.lastScope,
-          selectedCount,
-        );
-      }
+      setValue(root, "ccf-init-scope", normalizeInitializationScope(
+        state.lastScope,
+        getSelectedCount(api, prefWindow),
+      ));
     }
     if (state.lastMode && isMode(state.lastMode)) {
-      const mode = getControl(root, "ccf-init-mode");
-      if (mode) mode.value = state.lastMode;
+      setValue(root, "ccf-init-mode", state.lastMode);
     }
     if (state.lastProjects?.length) {
-      const ccf = getControl(root, "ccf-init-ccf");
-      const cas = getControl(root, "ccf-init-cas");
-      if (ccf) ccf.checked = state.lastProjects.includes("CCF");
-      if (cas) cas.checked = state.lastProjects.includes("CAS");
+      setChecked(root, "ccf-init-ccf", state.lastProjects.includes("CCF"));
+      setChecked(root, "ccf-init-cas", state.lastProjects.includes("CAS"));
     }
   } catch (error) {
     log("Could not restore CCF/CAS initialization settings", error);
@@ -279,17 +278,14 @@ function setProgress(
   id: string,
   done: number,
   total: number,
+  status: InitializationProgress["status"],
 ) {
   const progress = getControl(root, id);
-  if (!progress) return;
-  if (total > 0) {
-    progress.max = total;
-    progress.setAttribute("max", String(total));
-    progress.setAttribute("value", String(Math.min(done, total)));
-  } else {
-    progress.removeAttribute("value");
-    progress.setAttribute("max", "1");
-  }
+  const indeterminate = total <= 0 && (status === "running" || status === "cancelling");
+  const value = total > 0 ? Math.min(done, total) : Number(status === "completed");
+  setAttribute(progress, "hidden", status === "idle" ? "hidden" : null);
+  setAttribute(progress, "max", String(Math.max(1, total)));
+  setAttribute(progress, "value", indeterminate ? null : String(value));
 }
 
 function formatSummary(progress: InitializationProgress): string {
@@ -328,7 +324,7 @@ function formatStatus(progress: InitializationProgress): string {
     case "error":
       return "初始化失败";
     default:
-      return "尚未运行初始化";
+      return "尚未运行批量任务";
   }
 }
 
@@ -341,7 +337,7 @@ function formatError(error: unknown): string {
 function renderProgress(
   root: Element,
   api: InitializationPreferencesAPI,
-) {
+): boolean {
   let progress: InitializationProgress;
   let running = false;
   try {
@@ -350,7 +346,7 @@ function renderProgress(
   } catch (error) {
     setText(root, "ccf-init-status", "无法读取初始化状态");
     setText(root, "ccf-init-detail", formatError(error));
-    return;
+    return false;
   }
 
   setProgress(
@@ -358,25 +354,38 @@ function renderProgress(
     "ccf-init-overall-progress",
     progress.overallDone,
     progress.overallTotal,
+    progress.status,
   );
   setProgress(
     root,
     "ccf-init-stage-progress",
     progress.stageDone,
     progress.stageTotal,
+    progress.status,
   );
+  const zeroTotalLabels = {
+    idle: "空闲",
+    running: "准备中",
+    cancelling: "取消中",
+    completed: "0/0 (100%)",
+    cancelled: "已取消",
+    error: "失败",
+  };
   setText(
     root,
     "ccf-init-overall-value",
     progress.overallTotal > 0
       ? progress.overallDone + "/" + progress.overallTotal + " (" +
         progressPercent(progress.overallDone, progress.overallTotal) + "%)"
-      : "准备中",
+      : zeroTotalLabels[progress.status],
   );
   setText(root, "ccf-init-stage", progress.stage || "等待开始");
   setText(root, "ccf-init-status", formatStatus(progress));
   setText(root, "ccf-init-detail", progress.detail || "");
-  setText(root, "ccf-init-summary", formatSummary(progress));
+  const idle = progress.status === "idle";
+  setText(root, "ccf-init-summary", idle ? "" : formatSummary(progress));
+  setAttribute(getControl(root, "ccf-init-progress-section"), "data-status", progress.status);
+  setAttribute(getControl(root, "ccf-init-stage-line"), "hidden", idle ? "hidden" : null);
 
   const busy =
     running || progress.status === "running" || progress.status === "cancelling";
@@ -385,6 +394,30 @@ function renderProgress(
     root,
     "ccf-init-cancel",
     !running || progress.status === "cancelling",
+  );
+  return busy;
+}
+
+function renderSettings(
+  root: Element,
+  settings: ReturnType<typeof getPluginSettings>,
+) {
+  for (const key of Object.keys(SETTING_CONTROLS) as Array<keyof typeof SETTING_CONTROLS>) {
+    setChecked(root, SETTING_CONTROLS[key], settings[key]);
+  }
+}
+
+function renderCacheInfo(root: Element, api: InitializationPreferencesAPI) {
+  const stats = api.getCacheStatistics();
+  const formatStats = ({ total, auto, manual }: typeof stats.ccf) =>
+    `共 ${total} 条，自动 ${auto} 条，手动及忽略 ${manual} 条`;
+  setText(root, "ccf-cache-stats", `CCF ${formatStats(stats.ccf)}｜CAS ${formatStats(stats.cas)}`);
+
+  const { ccf, cas } = api.getCatalogInfo();
+  setText(
+    root,
+    "ccf-catalog-info",
+    `CCF ${ccf.version}（${ccf.venueCount} 项）｜CAS ${cas.version}（${cas.statusText}）`,
   );
 }
 
@@ -396,79 +429,142 @@ export function attachInitializationPreferences(
   cleanupByWindow.get(prefWindow)?.();
 
   const api = providedAPI || getAddonAPI();
-  let timer: any;
+  if (!api) {
+    setText(root, "ccf-init-status", "插件接口尚未就绪");
+    setText(root, "ccf-init-detail", "请重新打开 Zotero 设置页面。");
+    return () => {};
+  }
+
+  const pane = root.closest(".pane-container");
+  const isHidden = () => Boolean(root.closest("[hidden]"));
+  const listeners: Array<() => void> = [];
+  let timer: number | undefined;
+  let tickInterval: number | undefined;
   let cleaned = false;
+  let opened = false;
 
-  const cleanup = () => {
-    if (cleaned) return;
-    cleaned = true;
-    if (timer !== undefined) {
-      const clearIntervalFunction =
-        (prefWindow as any).clearInterval || globalThis.clearInterval;
-      clearIntervalFunction.call(prefWindow, timer);
-      timer = undefined;
-    }
-    getControl(root, "ccf-init-start")?.removeEventListener("command", start);
-    getControl(root, "ccf-init-start")?.removeEventListener("click", start);
-    getControl(root, "ccf-init-cancel")?.removeEventListener("command", cancel);
-    getControl(root, "ccf-init-cancel")?.removeEventListener("click", cancel);
-    prefWindow.removeEventListener("unload", cleanup);
-    if (cleanupByWindow.get(prefWindow) === cleanup) cleanupByWindow.delete(prefWindow);
+  const listen = (target: EventTarget | null, event: string, handler: EventListener) => {
+    if (!target) return;
+    target.addEventListener(event, handler);
+    listeners.push(() => target.removeEventListener(event, handler));
   };
-
+  const stopPolling = () => {
+    if (timer !== undefined) prefWindow.clearInterval(timer);
+    timer = undefined;
+    tickInterval = undefined;
+  };
   const sync = () => {
-    if (!api || cleaned) return;
-    syncSelectedItemsScope(root, api, prefWindow);
-    renderProgress(root, api);
+    if (cleaned || isHidden()) {
+      stopPolling();
+      return;
+    }
+    setText(
+      root,
+      "ccf-init-selected-items-option",
+      getInitializationScopeLabel(getSelectedCount(api, prefWindow)),
+    );
+    const interval = renderProgress(root, api) ? PROGRESS_POLL_INTERVAL : IDLE_POLL_INTERVAL;
+    if (tickInterval !== interval) {
+      stopPolling();
+      timer = prefWindow.setInterval(sync, interval);
+      tickInterval = interval;
+    }
+  };
+  const refreshCacheInfo = () => {
+    try {
+      renderCacheInfo(root, api);
+    } catch (error) {
+      setText(root, "ccf-cache-action-status", formatError(error));
+    }
+  };
+  const show = () => {
+    if (cleaned || isHidden()) return;
+    if (!opened) {
+      opened = true;
+      applyLastConfiguration(root, api, prefWindow);
+    }
+    try {
+      renderSettings(root, api.getPluginSettings());
+    } catch (error) {
+      log("Could not load CCF/CAS plugin settings", error);
+    }
+    refreshCacheInfo();
+    sync();
   };
 
   const start = () => {
-    if (!api || cleaned) return;
     const initializationConfig = readInitializationConfig(root);
     if (!initializationConfig) {
       setText(root, "ccf-init-validation", "请选择处理范围，并至少勾选一个识别项目。");
       return;
     }
-    setText(root, "ccf-init-validation", "");
-    cancelBackgroundWarmup();
-    try {
-      void api
-        .startInitialization(initializationConfig, prefWindow)
-        .then(sync, (error) => {
-          setText(root, "ccf-init-status", "初始化失败");
-          setText(root, "ccf-init-detail", formatError(error));
-          sync();
-        });
-    } catch (error) {
-      setText(root, "ccf-init-status", "初始化失败");
-      setText(root, "ccf-init-detail", formatError(error));
+    if (
+      initializationConfig.scope === "selected-items" &&
+      getSelectedCount(api, prefWindow) === 0
+    ) {
+      setText(root, "ccf-init-validation", "主窗口未选中普通条目。");
+      return;
     }
+    setText(root, "ccf-init-validation", "");
+    void api.startInitialization(initializationConfig, prefWindow).then(sync, (error) => {
+      if (cleaned) return;
+      setText(root, "ccf-init-validation", formatError(error));
+      sync();
+    });
     sync();
   };
 
-  const cancel = () => {
-    if (!api || cleaned) return;
+  listen(getControl(root, "ccf-init-start"), "click", start);
+  listen(getControl(root, "ccf-init-cancel"), "click", () => {
     api.cancelInitialization();
     sync();
-  };
-
-  cleanupByWindow.set(prefWindow, cleanup);
-  if (!api) {
-    setText(root, "ccf-init-status", "插件接口尚未就绪");
-    setText(root, "ccf-init-detail", "请重新打开 Zotero 设置页面。");
-    return cleanup;
+  });
+  for (const [key, id] of Object.entries(SETTING_CONTROLS)) {
+    listen(getControl(root, id), "change", () => {
+      try {
+        api.updatePluginSettings({ [key]: getChecked(root, id) });
+      } catch (error) {
+        log("Could not save CCF/CAS plugin settings", error);
+        show();
+      }
+    });
   }
+  listen(getControl(root, "ccf-cache-refresh"), "click", () => {
+    setText(root, "ccf-cache-action-status", "");
+    refreshCacheInfo();
+  });
+  listen(getControl(root, "ccf-cache-clear-auto"), "click", () => {
+    try {
+      const { ccfCleared, casCleared } = api.clearAutoCaches();
+      setText(root, "ccf-cache-action-status", `已清理 CCF ${ccfCleared} 条、CAS ${casCleared} 条。`);
+      refreshCacheInfo();
+    } catch (error) {
+      setText(root, "ccf-cache-action-status", formatError(error));
+    }
+  });
 
-  applyLastConfiguration(root, api, prefWindow);
-  getControl(root, "ccf-init-start")?.addEventListener("command", start);
-  getControl(root, "ccf-init-start")?.addEventListener("click", start);
-  getControl(root, "ccf-init-cancel")?.addEventListener("command", cancel);
-  getControl(root, "ccf-init-cancel")?.addEventListener("click", cancel);
-  prefWindow.addEventListener("unload", cleanup);
-  sync();
+  const WindowMutationObserver = (prefWindow as Window & typeof globalThis).MutationObserver;
+  const observer = pane && WindowMutationObserver ? new WindowMutationObserver(() => {
+    if (isHidden()) stopPolling();
+  }) : undefined;
+  if (pane) observer?.observe(pane, { attributes: true, attributeFilter: ["hidden"] });
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    stopPolling();
+    observer?.disconnect();
+    for (const remove of listeners) remove();
+    if (cleanupByWindow.get(prefWindow) === cleanup) cleanupByWindow.delete(prefWindow);
+  };
+  const onShowing: EventListener = (event) => {
+    if (event.target === event.currentTarget) show();
+  };
+  listen(root, "showing", onShowing);
+  listen(pane, "showing", onShowing);
+  listen(root, "unload", cleanup);
+  listen(prefWindow, "unload", cleanup);
+  cleanupByWindow.set(prefWindow, cleanup);
+  show();
 
-  const setIntervalFunction =
-    (prefWindow as any).setInterval || globalThis.setInterval;
-  timer = setIntervalFunction.call(prefWindow, sync, PROGRESS_POLL_INTERVAL);
   return cleanup;
 }
