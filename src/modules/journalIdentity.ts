@@ -19,14 +19,28 @@ function getField(item: Zotero.Item, field: string): string {
   }
 }
 
+export function isValidISSNChecksum(value: string): boolean {
+  const compact = value.replace(/[^0-9Xx]/g, "").toUpperCase();
+  if (!/^[0-9]{7}[0-9X]$/.test(compact)) return false;
+  let sum = 0;
+  for (let index = 0; index < 8; index++) {
+    const ch = compact[index];
+    const digit = ch === "X" ? 10 : Number(ch);
+    sum += (8 - index) * digit;
+  }
+  return sum % 11 === 0;
+}
+
 export function normalizeISSN(value: string): string | undefined {
   const compact = value.replace(/[^0-9Xx]/g, "").toUpperCase();
   if (!/^[0-9]{7}[0-9X]$/.test(compact)) return undefined;
+  if (!isValidISSNChecksum(compact)) return undefined;
   return compact;
 }
 
 export function extractISSNs(value: string): string[] {
-  const candidates = value.match(/(?<![A-Za-z0-9])[0-9]{4}[- \t]?[0-9]{3}[0-9Xx](?![A-Za-z0-9])/g) || [];
+  const candidates =
+    value.match(/(?<![A-Za-z0-9])[0-9]{4}[- \t]?[0-9]{3}[0-9Xx](?![A-Za-z0-9])/g) || [];
   return [
     ...new Set(
       candidates

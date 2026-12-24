@@ -16,6 +16,7 @@ import {
 } from "./modules/menu";
 import { getAutoClassifyNewItems } from "./modules/pluginPrefs";
 import { invalidateItemStates } from "./modules/storage";
+import { softRefreshItemsView } from "./modules/viewRefresh";
 import {
   attachInitializationPreferences,
   registerPreferencesPane,
@@ -133,6 +134,9 @@ async function onNotify(
   if (event === "modify") {
     invalidateItemStates(ids);
     invalidateCASItemStates(ids);
+    if (!getAutoClassifyNewItems()) {
+      softRefreshItemsView(ids);
+    }
   }
   if (getAutoClassifyNewItems()) enqueueAutoClassifyItems(ids);
 }

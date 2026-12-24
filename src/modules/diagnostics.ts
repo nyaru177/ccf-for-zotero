@@ -55,11 +55,38 @@ function formatEvidence(result: MatchResult): string[] {
 
 function formatResult(result: MatchResult): string {
   if (result.status === "matched") {
+    const venueLabel = result.abbr || result.fullName || result.venueText;
+    const header = venueLabel
+      ? `结果：CCF ${result.rank} | ${venueLabel}`
+      : `结果：CCF ${result.rank}`;
     return [
-      `结果：CCF ${result.rank} | ${result.abbr}`,
+      header,
       `全称：${result.fullName || "n/a"}`,
       `分类：${result.category || "n/a"}`,
+      ...(result.secondaryCatalog ? [`另见目录：${result.secondaryCatalog}`] : []),
       `来源文本：${result.venueText || "n/a"}`,
+      ...formatEvidence(result),
+      `置信度：${formatConfidence(result)}`,
+    ].join("\n");
+  }
+
+  if (result.status === "none" && result.trackType && result.trackType !== "main") {
+    const display = unpackColumnData(
+      formatColumnDataForState({
+        ...result,
+        itemKey: "diagnostics",
+        updatedAt: new Date().toISOString(),
+      }),
+    ).display;
+    const venueText = result.venueText || "n/a";
+    return [
+      `结果：${display}`,
+      ...(result.parentAbbr ? [`关联主会：${result.parentAbbr}${result.parentFullName && result.parentFullName !== result.parentAbbr ? `（${result.parentFullName}）` : ""}`] : []),
+      ...(result.parentRank ? [`主会等级：CCF ${result.parentRank}`] : []),
+      `论文类型：${result.trackType}`,
+      "目录状态：不计入 CCF 正式目录",
+      `来源文本：${venueText}`,
+      ...(result.evidence?.length ? [`识别依据：${result.evidence.join("；")}`] : []),
       ...formatEvidence(result),
       `置信度：${formatConfidence(result)}`,
     ].join("\n");

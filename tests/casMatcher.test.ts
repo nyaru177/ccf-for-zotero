@@ -229,9 +229,15 @@ describe("CAS journal matcher", () => {
       assert.equal(result.journalKey, "nature");
       assert.equal(result.matchedField, "extra");
     }
-    // The current snapshot contains a handful of exceptions to the checksum.
-    const bundledException = matchCASItem(makeItem({ ISSN: "0030-211X" }), catalogIndex);
-    assert.equal(bundledException.journalKey, "radical-philosophy");
+    // Checksum-invalid ISSNs in the snapshot must not match by ISSN, while title matching still works.
+    const rejectedChecksum = matchCASItem(makeItem({ ISSN: "0030-211X" }), catalogIndex);
+    assert.equal(rejectedChecksum.status, "unknown");
+    const byTitleFallback = matchCASItem(
+      makeItem({ publicationTitle: "RADICAL PHILOSOPHY", ISSN: "0030-211X" }),
+      catalogIndex,
+    );
+    assert.equal(byTitleFallback.journalKey, "radical-philosophy");
+    assert.equal(byTitleFallback.matchedField, "publicationTitle");
   });
 
   it("returns CAS None when a journal is identifiable but absent from the snapshot", () => {

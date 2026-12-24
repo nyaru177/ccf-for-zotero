@@ -122,7 +122,7 @@ function compareVenues(a: CCFVenue, b: CCFVenue): number {
     a.kind.localeCompare(b.kind) ||
     a.category.localeCompare(b.category, "zh-CN") ||
     rankOrder[a.rank] - rankOrder[b.rank] ||
-    a.abbr.localeCompare(b.abbr)
+    (a.abbr || a.fullName).localeCompare(b.abbr || b.fullName)
   );
 }
 
@@ -169,14 +169,17 @@ export function searchVenueOptions(
 }
 
 export function venueToManualResult(venue: CCFVenue): MatchResult {
+  const venueLabel = venue.abbr || venue.fullName;
   return {
     status: "matched",
     source: "manual",
     rank: venue.rank,
+    officialRank: venue.rank,
+    trackType: "main",
     abbr: venue.abbr,
     fullName: venue.fullName,
     category: venue.category,
-    venueText: venue.abbr,
+    venueText: venueLabel,
     confidence: 1,
   };
 }
@@ -196,7 +199,7 @@ export function groupVenuesForBrowse() {
   for (const categoryMap of groups.values()) {
     for (const rankMap of categoryMap.values()) {
       for (const venues of rankMap.values()) {
-        venues.sort((a, b) => a.abbr.localeCompare(b.abbr));
+        venues.sort((a, b) => (a.abbr || a.fullName).localeCompare(b.abbr || b.fullName));
       }
     }
   }
@@ -703,7 +706,7 @@ export async function openManualVenueSelector(
 
         const abbr = createHtmlElement<HTMLSpanElement>(doc, "span");
         abbr.className = "ccf-venue-abbr";
-        abbr.textContent = venue.abbr;
+        abbr.textContent = venue.abbr || venue.fullName;
         line.appendChild(abbr);
 
         const type = createHtmlElement<HTMLSpanElement>(doc, "span");

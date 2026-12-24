@@ -1,5 +1,39 @@
 # Release Notes
 
+## v0.2.7
+
+这是一次基于 v0.2.6 桌面实机审阅（`review-20261224`）的准确性、非主会论文增强、缓存一致性、性能优化与界面体验升级版本。
+
+### 主要变更
+
+- **非主会论文识别与三种显示模式（Findings / Workshop / Short / Demo / Industry / Extended Abstract）**：
+  - 修复跨字段证据穿透：当 `proceedingsTitle`、`identifier` 或任意非标题字段包含 `Workshops`、`Findings`、`Companion`、`Extended Abstracts` 等标记时，禁止 `conferenceName` 或主会简称将其误判为 CCF 正式主会（如 `CVPR Workshops + CVPR` 与 `Findings ACL + ACL` 现均保持 `officialRank: undefined`、`status: "none"`）。
+  - 独立被 CCF 目录收录的 Workshop（如 `HotSec`）继续优先保留其官方等级。
+  - 在保持严格目录统计口径的前提下，数据结构新增 `parentRank`、`parentAbbr`、`parentFullName`、`parentCategory`、`trackType`、`officialRank`、`secondaryCatalog` 与 `evidence`。
+  - 设置页新增「非主会论文显示策略」：
+    - **严格目录模式**：显示 `None · Findings | ACL` / `None · Workshop | CVPR`（按 `None` 排序）。
+    - **增强标记模式（默认推荐）**：显示 `A-F | ACL`、`A-W | CVPR`、`B-F | EMNLP` 等辅助徽章，并通过底色和边框区分（主会实底实线、Findings 浅底实线、Workshop 浅底虚线、Short/Demo/Industry/EA 浅底点线）；无法确定主会时仅显示类型标签（如 `Workshop`），避免错误继承等级。
+    - **自定义参考等级模式**：可按 Findings / Workshop / Short Paper / Demo Paper 独立配置「降低一级（显示 `B*` / `C*`）」「仅标记类型」或「按未收录显示」。
+  - 个人浏览排序权重按 `A > A-F > B > B* > A-W > B-F > C > C* > B-W > C-F > C-W > 无主会非主会 > None > Preprint > Unknown` 排列，并支持在设置页关闭或控制悬停提示内容。
+- **CCF 识别准确性与显示修复**：
+  - 修复 47 个无简称目录记录（如 `Machine Learning`、`Neural Networks`、`Information Sciences`、`Parallel Computing`、`Journal of Cryptology` 等）在自动显示、手动设置、分类浏览、选择器和诊断窗口中显示为 `Unknown` 或空名的问题。
+  - 期刊/会议存在正式刊会字段时，禁止仅凭标题末尾括号缩写（如 `Nature` + `Anterior cruciate ligament (ACL)`）推断顶会。
+  - 调整匹配优先级：先执行未经 `Proceedings of the` / 括号删减的原始全称精确匹配，修复 `Proceedings of the IEEE`、`Proceedings of the ACM on Human-Computer Interaction`、`IEEE Transactions on Very Large Scale Integration (VLSI) Systems`；优化 `FSE` / `CC` 等同名缩写消歧，确保 `FSE 2024` + 软件工程全称正确命中 `CCF A | FSE`，无消歧线索时标为待确认并列出候选；双目录重叠期刊在详情与诊断中标出 `另见` 目录。
+- **缓存一致性与写入原子性修复**：
+  - 关闭自动识别后修改条目会立即触发视图重绘；`storage.ts` 与 `casStorage.ts` 在每次会话首次读取自动缓存条目时校验字段指纹，彻底修复重启后旧过期分级重新出现的问题（手动与忽略状态仍受保护）。
+  - `ignoreItems`、`clearItemStates`、`ignoreCASItems`、`clearCASItemStates` 改为先拷贝再写入，避免偏好写入失败时污染内存缓存。
+- **CAS 校验、常见简称、分区筛选与冲突提示**：
+  - `normalizeISSN()` 严格执行 ISSN 模 11 校验位验证（同时作用于输入、Extra 与索引构建），拒绝 `2576-989X`、`0030-211X` 等无效校验位号码触发错误匹配，异常快照条目仍可通过刊名正常匹配；`audit:cas-catalog` 输出 `checksumWarnings` 统计。
+  - 新增 `src/modules/casAbbreviations.ts` 维护 67 组经过核对的常见计算机/综合期刊简称映射（如 `TPAMI`、`TKDE`、`JMLR`、`TIFS`、`Nat Commun`、`JCST` 等），手动选择器与自动识别均支持简称检索（`JCST` 保持双候选消歧不盲选）。
+  - CAS 手动选择器分区筛选区分「大类 1区..4区」与「任一分区 1区..4区（含小类）」，并在焦点行展开完整长刊名、优化零命中提示。
+  - 同名多候选在列中显示虚线橙色 `CAS 待确认` 徽章并列出候选；ISSN 与刊名指向不同期刊时保留 ISSN 优先并提示冲突。
+- **性能优化与 UI 体验**：
+  - CCF 索引构建时预计算别名、正则、标记与紧凑集合，并在 `findVenue` 中启用有界缓存与 `includes` 快路径；`autoSync` 队列增加 25 ms 时间片让出并提升批大小至 250。
+  - CCF / CAS 自定义列接入 CSS Container Queries，窄列自动展示 `A`、`A-F`、`1区` 等核心等级，宽列展示完整徽章。
+  - 初始化完成后清晰区分「已检查 N 篇 · 无需更新」与实际更新数量，保留手动设置计数，并在任务完成/取消/失败时自动刷新全库缓存统计。
+  - 分离右键菜单中原本重复的两个动作：「强制重新识别自动结果（保留手动）」与「恢复自动匹配（移除手动与忽略）」。
+  - 修复 README CI 徽章分支（`v0.2-cas` → `main`），设置页补充首次启用列提示。
+
 ## v0.2.6
 
 这是一次聚焦新文献自动识别、菜单/设置重构、CCF/CAS 识别准确度修复、手动选择器体验与缓存原子性的综合修复版本，并在真实 Zotero 10.0.8 桌面环境完成了端到端验收。

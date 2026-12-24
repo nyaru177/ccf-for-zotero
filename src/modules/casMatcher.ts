@@ -4,6 +4,7 @@ import {
   CASMatchResult,
   JournalIdentityCandidate,
 } from "./casTypes";
+import { getCuratedAliasesForISSN } from "./casAbbreviations";
 import {
   isCASApplicableItem,
   normalizeExactJournalTitle,
@@ -12,7 +13,7 @@ import {
   resolveJournalIdentityCandidates,
 } from "./journalIdentity";
 
-const CAS_MATCHER_VERSION = "0.2.1-cas-identity";
+const CAS_MATCHER_VERSION = "0.2.7-cas-identity";
 
 type JournalMap = Map<string, CASJournal[]>;
 
@@ -38,8 +39,13 @@ export function buildCASIndex(catalog: CASCatalog): CASIndex {
   const byNormalizedTitle: JournalMap = new Map();
 
   for (const journal of catalog.journals) {
+    const validISSNs: string[] = [];
     for (const value of [...(journal.issn || []), ...(journal.eissn || [])]) {
-      addToIndex(byISSN, normalizeISSN(value), journal);
+      const normalized = normalizeISSN(value);
+      if (normalized) {
+        addToIndex(byISSN, normalized, journal);
+        validISSNs.push(normalized);
+      }
     }
 
     for (const title of [journal.title, journal.titleZh]) {
@@ -48,7 +54,17 @@ export function buildCASIndex(catalog: CASCatalog): CASIndex {
     if (journal.abbreviation) {
       addToIndex(byExactAbbreviation, normalizeExactJournalTitle(journal.abbreviation), journal);
     }
-    for (const title of [journal.title, journal.titleZh, journal.abbreviation, ...(journal.aliases || [])]) {
+    for (const issn of validISSNs) {
+      for (const alias of getCuratedAliasesForISSN(issn)) {
+        addToIndex(byExactAbbreviation, normalizeExactJournalTitle(alias), journal);
+      }
+    }
+    for (const title of [
+      journal.title,
+      journal.titleZh,
+      journal.abbreviation,
+      ...(journal.aliases || []),
+    ]) {
       if (title) addToIndex(byNormalizedTitle, normalizeJournalTitle(title), journal);
     }
   }
@@ -66,6 +82,7 @@ function toMatchedResult(
   candidate: JournalIdentityCandidate,
   matchMethod: string,
   confidence: number,
+  extra?: Pick<CASMatchResult, "conflictReason" | "candidateNames">,
 ): CASMatchResult {
   return {
     status: "matched",
@@ -84,9 +101,34 @@ function toMatchedResult(
     matchedField: candidate.field,
     matchedValue: candidate.value,
     matchMethod,
+    conflictReason: extra?.conflictReason,
+    candidateNames: extra?.candidateNames,
     confidence,
     catalogVersion: index.catalog.version,
   };
+}
+
+function findConflictingTitleJournal(
+  matched: CASJournal,
+  titles: JournalIdentityCandidate[],
+  index: CASIndex,
+): CASJournal | undefined {
+  for (const candidate of titles) {
+    const exactKey = normalizeExactJournalTitle(candidate.value);
+    if (!exactKey) continue;
+    const exactMatches =
+      index.byExactTitle.get(exactKey) ||
+      index.byExactAbbreviation.get(exactKey);
+    if (exactMatches?.length && !exactMatches.includes(matched)) {
+      return exactMatches[0];
+    }
+  }
+  return undefined;
+}
+
+function formatCandidateName(journal: CASJournal): string {
+  const issn = journal.issn?.[0] || journal.eissn?.[0];
+  return issn ? `${journal.title} (${issn})` : journal.title;
 }
 
 export function matchCASCandidates(
@@ -124,7 +166,24 @@ export function matchCASCandidates(
     if (agreement.length === 1) {
       const [journal] = agreement;
       const evidence = strongest.hits.find((hit) => hit.journals.includes(journal))!;
-      const method = strongest.method === "ISSN 精确匹配"
+      const isISSN = strongest.method === "ISSN 精确匹配";
+      if (isISSN) {
+        const conflicting = findConflictingTitleJournal(journal, titles, index);
+        if (conflicting) {
+          return toMatchedResult(
+            index,
+            journal,
+            evidence.candidate,
+            `ISSN 精确匹配（与刊名 ${conflicting.title} 存在冲突）`,
+            0.75,
+            {
+              conflictReason: "issn-title-conflict",
+              candidateNames: [journal.title, conflicting.title],
+            },
+          );
+        }
+      }
+      const method = isISSN
         ? strongest.method
         : `${evidence.candidate.field} ${strongest.method}`;
       return toMatchedResult(index, journal, evidence.candidate, method, strongest.confidence);
@@ -145,6 +204,10 @@ export function matchCASCandidates(
       matchMethod: possible
         ? "命中多本期刊，现有线索无法唯一确认"
         : "已识别期刊身份，但未命中当前 CAS 快照",
+      conflictReason: possible ? "ambiguous" : undefined,
+      candidateNames: possible
+        ? [...possible].slice(0, 4).map(formatCandidateName)
+        : undefined,
       confidence: 0.5,
       catalogVersion: index.catalog.version,
     };

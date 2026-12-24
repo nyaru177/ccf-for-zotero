@@ -44,7 +44,11 @@ function addCandidate(
 }
 
 function hasWorkshopMarker(value: string): boolean {
-  return /\bworkshops?\b/i.test(value) || /\bCVPR\d{4}W\b/i.test(value);
+  return (
+    /\bworkshops?\b/i.test(value) ||
+    /\b(?:cvpr|iccv|eccv|wacv)\d{0,4}w\b/i.test(value) ||
+    /\b(?:findings|companion|extended abstracts?|adjunct)\b/i.test(value)
+  );
 }
 
 function extractBracketAbbr(value: string): string[] {
@@ -191,16 +195,46 @@ function extractAclAnthologyHints(value: string): string[] {
       continue;
     }
 
-    if (/^acl-(long|short|main)$/.test(code)) {
+    if (/^acl-(long|main)$/.test(code)) {
       hints.push("ACL");
+    } else if (code === "acl-short") {
+      hints.push("ACL Short Paper");
+    } else if (/^acl-demos?$/.test(code)) {
+      hints.push("ACL System Demonstrations");
+    } else if (code === "acl-industry") {
+      hints.push("ACL Industry Track");
     } else if (code === "emnlp-main") {
       hints.push("EMNLP");
-    } else if (/^naacl-(long|short|main)$/.test(code)) {
+    } else if (code === "emnlp-short") {
+      hints.push("EMNLP Short Paper");
+    } else if (/^emnlp-demos?$/.test(code)) {
+      hints.push("EMNLP System Demonstrations");
+    } else if (code === "emnlp-industry") {
+      hints.push("EMNLP Industry Track");
+    } else if (/^naacl-(long|main)$/.test(code)) {
       hints.push("NAACL");
+    } else if (code === "naacl-short") {
+      hints.push("NAACL Short Paper");
+    } else if (/^naacl-demos?$/.test(code)) {
+      hints.push("NAACL System Demonstrations");
+    } else if (code === "naacl-industry") {
+      hints.push("NAACL Industry Track");
     } else if (code === "coling-main") {
       hints.push("COLING");
-    } else if (/^eacl-(long|short|main)$/.test(code)) {
+    } else if (code === "coling-short") {
+      hints.push("COLING Short Paper");
+    } else if (/^coling-demos?$/.test(code)) {
+      hints.push("COLING System Demonstrations");
+    } else if (code === "coling-industry") {
+      hints.push("COLING Industry Track");
+    } else if (/^eacl-(long|main)$/.test(code)) {
       hints.push("EACL");
+    } else if (code === "eacl-short") {
+      hints.push("EACL Short Paper");
+    } else if (/^eacl-demos?$/.test(code)) {
+      hints.push("EACL System Demonstrations");
+    } else if (code === "eacl-industry") {
+      hints.push("EACL Industry Track");
     }
   }
 
@@ -232,12 +266,19 @@ function addIdentifierHints(candidates: VenueCandidate[], item: Zotero.Item) {
     addCandidate(candidates, hint, "identifier:acl-anthology", "conference");
   }
 
-  if (/cvpr\d{4}w\b|_cvprw_\d{4}_paper/.test(normalizedIdentifierText)) {
+  const hasCVPRWorkshopSignal =
+    /\b(?:cvpr\d{4}w\b|_cvprw_\d{4}_paper|10\.1109\/cvprw\d*)/i.test(normalizedIdentifierText) ||
+    hasWorkshopMarker(venueContext);
+  if (/\b(?:cvpr\d{4}w\b|_cvprw_\d{4}_paper|10\.1109\/cvprw\d*)/i.test(normalizedIdentifierText)) {
     addCandidate(candidates, "CVPR Workshops", "identifier", "conference");
   } else if (
+    !hasCVPRWorkshopSignal &&
     /cvpr\d{4}\/html|_cvpr_\d{4}_paper/.test(normalizedIdentifierText)
   ) {
     addCandidate(candidates, "CVPR", "identifier", "conference", venueContext);
+  }
+  if (/\b(?:iccv\d{4}w\b|_iccvw_\d{4}_paper|10\.1109\/iccvw\d*)/i.test(normalizedIdentifierText)) {
+    addCandidate(candidates, "ICCV Workshops", "identifier", "conference");
   }
 
   for (const prefix of extractDoiVenuePrefix(identifierText)) {
@@ -314,13 +355,16 @@ export function resolveVenueCandidates(item: Zotero.Item): VenueResolution {
     }
   }
 
-  if (["conferencePaper", "journalArticle", "preprint", "bookSection"].includes(itemType)) {
-    const suffix = getField(item, "title").match(/\(([A-Za-z][A-Za-z0-9+/-]{1,})\)$/);
-    if (suffix) addCandidate(candidates, suffix[1], "title");
-  }
-
   for (const venue of extractExtraVenues(getField(item, "extra"))) {
     addVenueField(candidates, venue, "extra");
+  }
+
+  if (
+    ["conferencePaper", "journalArticle", "preprint", "bookSection"].includes(itemType) &&
+    !candidates.some(isFormalVenueCandidate)
+  ) {
+    const suffix = getField(item, "title").match(/\(([A-Za-z][A-Za-z0-9+/-]{1,})\)$/);
+    if (suffix) addCandidate(candidates, suffix[1], "title");
   }
 
   addIdentifierHints(candidates, item);

@@ -56,7 +56,20 @@ function makePane(lastScope?: InitializationScope) {
     clearInterval: (id: number) => timers.delete(id),
   });
   const calls = { start: 0, cancel: 0, clear: 0, stats: 0 };
-  let settings = { autoClassifyNewItems: false, startupWarmupEnabled: true };
+  let settings = {
+    autoClassifyNewItems: false,
+    startupWarmupEnabled: true,
+    nonMainDisplayMode: "enhanced" as const,
+    customTrackPolicies: {
+      findings: "downgrade-1" as const,
+      workshop: "downgrade-1" as const,
+      short: "downgrade-1" as const,
+      demo: "tag-only" as const,
+    },
+    distinguishNonMainInList: true,
+    showParentVenueInTooltip: true,
+    includeNonMainInSort: true,
+  };
   const api: InitializationPreferencesAPI = {
     getInitializationState: () => ({ version: 1, hasSeenWizard: false, lastScope }),
     getInitializationProgress: () => state.progress,
@@ -65,7 +78,15 @@ function makePane(lastScope?: InitializationScope) {
     cancelInitialization() { calls.cancel++; return true; },
     getSelectedInitializationItemCount: () => state.selected,
     getPluginSettings: () => settings,
-    updatePluginSettings: (patch) => (settings = { ...settings, ...patch }),
+    updatePluginSettings: (patch) =>
+      (settings = {
+        ...settings,
+        ...patch,
+        customTrackPolicies: {
+          ...settings.customTrackPolicies,
+          ...patch.customTrackPolicies,
+        },
+      } as typeof settings),
     getCacheStatistics() {
       calls.stats++;
       return { ccf: { total: 1, manual: 1, auto: 0 }, cas: { total: 2, manual: 1, auto: 1 } };
@@ -371,5 +392,49 @@ describe("CCF/CAS initialization preference pane", () => {
     assert.equal(pane.calls.clear, 1);
     assert.match(pane.control("ccf-cache-action-status").textContent, /CAS 1 条/);
     pane.cleanup();
+  });
+
+  it("shows checked-count completion text and refreshes cache stats when a running job finishes", () => {
+    const pane = makePane();
+    assert.equal(pane.calls.stats, 1);
+
+    // Steady idle poll must not spam cache stats refreshes.
+    pane.poll();
+    assert.equal(pane.calls.stats, 1);
+
+    pane.state.progress.status = "running";
+    pane.poll();
+    assert.equal(pane.calls.stats, 1);
+
+    pane.state.progress.status = "completed";
+    pane.state.progress.overallTotal = 0;
+    pane.state.progress.checkedCount = 18;
+    pane.poll();
+    assert.equal(pane.calls.stats, 2);
+    assert.equal(pane.control("ccf-init-overall-value").textContent, "已检查 18 篇 · 无需更新");
+    pane.cleanup();
+  });
+
+  it("contains non-main display policy controls and column-enablement tip", () => {
+    const markup = readFileSync(
+      resolve(projectRoot, "addon/content/preferences.xhtml"),
+      "utf8",
+    );
+    for (const id of [
+      "ccf-pref-non-main-mode-strict",
+      "ccf-pref-non-main-mode-enhanced",
+      "ccf-pref-non-main-mode-custom",
+      "ccf-pref-custom-panel",
+      "ccf-pref-custom-findings",
+      "ccf-pref-custom-workshop",
+      "ccf-pref-custom-short",
+      "ccf-pref-custom-demo",
+      "ccf-pref-distinguish-non-main",
+      "ccf-pref-show-parent-tooltip",
+      "ccf-pref-include-non-main-sort",
+    ]) {
+      assert.match(markup, new RegExp(`id="${id}"`), `expected ${id}`);
+    }
+    assert.match(markup, /列表表头右键勾选/);
   });
 });

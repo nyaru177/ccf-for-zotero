@@ -194,10 +194,33 @@ it("persists preferences and clears only automatic cache entries", async (t) => 
   const automatic = makeItem(3).item;
   const env = await setup(t, [manual, ignored, automatic]);
   const version = getCASCatalogVersion();
-  assert.deepEqual(getPluginSettings(), { autoClassifyNewItems: true, startupWarmupEnabled: true });
+  assert.deepEqual(getPluginSettings(), {
+    autoClassifyNewItems: true,
+    startupWarmupEnabled: true,
+    nonMainDisplayMode: "enhanced",
+    customTrackPolicies: {
+      findings: "downgrade-1",
+      workshop: "downgrade-1",
+      short: "downgrade-1",
+      demo: "tag-only",
+    },
+    distinguishNonMainInList: true,
+    showParentVenueInTooltip: true,
+    includeNonMainInSort: true,
+  });
   assert.deepEqual(updatePluginSettings({ autoClassifyNewItems: false }), {
     autoClassifyNewItems: false,
     startupWarmupEnabled: true,
+    nonMainDisplayMode: "enhanced",
+    customTrackPolicies: {
+      findings: "downgrade-1",
+      workshop: "downgrade-1",
+      short: "downgrade-1",
+      demo: "tag-only",
+    },
+    distinguishNonMainInList: true,
+    showParentVenueInTooltip: true,
+    includeNonMainInSort: true,
   });
   setStartupWarmupEnabled(false);
   const win = { setTimeout: t.mock.fn() };
@@ -208,7 +231,20 @@ it("persists preferences and clears only automatic cache entries", async (t) => 
   await env.tick();
   assert.equal(env.resolveItems.mock.callCount(), 0);
   setAutoClassifyNewItems(true);
-  assert.deepEqual(getPluginSettings(), { autoClassifyNewItems: true, startupWarmupEnabled: false });
+  assert.deepEqual(getPluginSettings(), {
+    autoClassifyNewItems: true,
+    startupWarmupEnabled: false,
+    nonMainDisplayMode: "enhanced",
+    customTrackPolicies: {
+      findings: "downgrade-1",
+      workshop: "downgrade-1",
+      short: "downgrade-1",
+      demo: "tag-only",
+    },
+    distinguishNonMainInList: true,
+    showParentVenueInTooltip: true,
+    includeNonMainInSort: true,
+  });
 
   saveManualMatch(manual, { status: "matched", source: "manual", abbr: "ACL" });
   saveManualCASMatches([manual], { status: "matched", source: "manual" }, version);

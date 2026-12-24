@@ -6,6 +6,9 @@
   <html:p class="ccf-intro">
     使用插件内置的离线数据识别 CCF 分级和 CAS 中科院分区。结果保存在插件私有缓存中，不修改 Zotero 条目字段。
   </html:p>
+  <html:p class="ccf-tip">
+    提示：如果文献列表尚未显示 CCF / CAS 列，请在列表表头右键勾选「CCF」和「CAS」。
+  </html:p>
 
   <html:fieldset class="ccf-section">
     <html:legend>自动识别</html:legend>
@@ -17,6 +20,74 @@
       <html:input id="ccf-pref-startup-warmup" class="ccf-check" type="checkbox" checked="checked" />
       <html:span>启动 Zotero 时后台准备当前视图未缓存的条目（最多 80 条）</html:span>
     </html:label>
+  </html:fieldset>
+
+  <html:fieldset class="ccf-section">
+    <html:legend>非主会论文显示策略</html:legend>
+    <html:div class="ccf-radio-group" role="radiogroup" aria-label="非主会论文显示策略">
+      <html:label class="ccf-check-row" for="ccf-pref-non-main-mode-strict">
+        <html:input id="ccf-pref-non-main-mode-strict" class="ccf-radio" type="radio" name="ccf-non-main-mode" value="strict" />
+        <html:span>严格遵循 CCF 目录（显示 None · Findings / None · Workshop）</html:span>
+      </html:label>
+      <html:label class="ccf-check-row" for="ccf-pref-non-main-mode-enhanced">
+        <html:input id="ccf-pref-non-main-mode-enhanced" class="ccf-radio" type="radio" name="ccf-non-main-mode" value="enhanced" checked="checked" />
+        <html:span>保留主会等级并标记论文类型（推荐，显示 A-F / A-W）</html:span>
+      </html:label>
+      <html:label class="ccf-check-row" for="ccf-pref-non-main-mode-custom">
+        <html:input id="ccf-pref-non-main-mode-custom" class="ccf-radio" type="radio" name="ccf-non-main-mode" value="custom" />
+        <html:span>自定义参考等级（以 * 标记，与官方等级分开统计）</html:span>
+      </html:label>
+    </html:div>
+
+    <html:div id="ccf-pref-custom-panel" class="ccf-custom-panel" hidden="hidden">
+      <html:label class="ccf-field" for="ccf-pref-custom-findings">
+        <html:span>Findings</html:span>
+        <html:select id="ccf-pref-custom-findings" class="ccf-select">
+          <html:option value="downgrade-1" selected="selected">降低一级（如 A → B*）</html:option>
+          <html:option value="tag-only">仅标记类型（如 A-F）</html:option>
+          <html:option value="strict-none">按未收录显示（None · Findings）</html:option>
+        </html:select>
+      </html:label>
+      <html:label class="ccf-field" for="ccf-pref-custom-workshop">
+        <html:span>Workshop</html:span>
+        <html:select id="ccf-pref-custom-workshop" class="ccf-select">
+          <html:option value="downgrade-1" selected="selected">降低一级（如 A → B*）</html:option>
+          <html:option value="tag-only">仅标记类型（如 A-W）</html:option>
+          <html:option value="strict-none">按未收录显示（None · Workshop）</html:option>
+        </html:select>
+      </html:label>
+      <html:label class="ccf-field" for="ccf-pref-custom-short">
+        <html:span>Short Paper</html:span>
+        <html:select id="ccf-pref-custom-short" class="ccf-select">
+          <html:option value="downgrade-1" selected="selected">降低一级（如 A → B*）</html:option>
+          <html:option value="tag-only">仅标记类型（如 A-S）</html:option>
+          <html:option value="strict-none">按未收录显示（None · Short Paper）</html:option>
+        </html:select>
+      </html:label>
+      <html:label class="ccf-field" for="ccf-pref-custom-demo">
+        <html:span>Demo Paper</html:span>
+        <html:select id="ccf-pref-custom-demo" class="ccf-select">
+          <html:option value="downgrade-1">降低一级（如 A → B*）</html:option>
+          <html:option value="tag-only" selected="selected">仅标记类型（如 A-D）</html:option>
+          <html:option value="strict-none">按未收录显示（None · Demo）</html:option>
+        </html:select>
+      </html:label>
+    </html:div>
+
+    <html:div class="ccf-suboptions">
+      <html:label class="ccf-check-row" for="ccf-pref-distinguish-non-main">
+        <html:input id="ccf-pref-distinguish-non-main" class="ccf-check" type="checkbox" checked="checked" />
+        <html:span>在列表中区分非主会论文</html:span>
+      </html:label>
+      <html:label class="ccf-check-row" for="ccf-pref-show-parent-tooltip">
+        <html:input id="ccf-pref-show-parent-tooltip" class="ccf-check" type="checkbox" checked="checked" />
+        <html:span>在悬停提示中显示关联主会</html:span>
+      </html:label>
+      <html:label class="ccf-check-row" for="ccf-pref-include-non-main-sort">
+        <html:input id="ccf-pref-include-non-main-sort" class="ccf-check" type="checkbox" checked="checked" />
+        <html:span>将非主会参考等级纳入个人排序</html:span>
+      </html:label>
+    </html:div>
   </html:fieldset>
 
   <html:fieldset class="ccf-section">

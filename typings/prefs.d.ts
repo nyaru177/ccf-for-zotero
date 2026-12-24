@@ -10,6 +10,11 @@ declare namespace _ZoteroTypes {
       "enable": boolean;
       "autoClassifyNewItems": boolean;
       "startupWarmupEnabled": boolean;
+      "nonMainDisplayMode": string;
+      "customTrackPolicies": string;
+      "distinguishNonMainInList": boolean;
+      "showParentVenueInTooltip": boolean;
+      "includeNonMainInSort": boolean;
     };
   }
 }

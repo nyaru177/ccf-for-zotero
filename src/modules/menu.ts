@@ -78,10 +78,10 @@ const text = {
   cancelInitialization: "取消初始化",
   cancelWarmup: "取消后台准备",
   refresh: "刷新所选条目",
-  clearAndRefresh: "清除缓存并重新识别",
+  clearAndRefresh: "强制重新识别自动结果（保留手动）",
   diagnostics: "显示识别诊断",
   ignore: "忽略所选条目",
-  restore: "恢复自动匹配",
+  restore: "恢复自动匹配（移除手动与忽略）",
   ccfGroup: "CCF 分级",
   casGroup: "CAS 中科院分区",
   ccfPending: "只刷新 Unknown / CCF None",
@@ -355,7 +355,8 @@ async function showDiagnostics(win: Window, ranking: Ranking) {
 function setManualVenue(win: Window, items: Zotero.Item[], venue: CCFVenue) {
   saveManualMatches(items, venueToManualResult(venue));
   softRefreshItemsView(items, win);
-  alertUser(win, `已为 ${items.length} 个条目设置为 CCF ${venue.rank} | ${venue.abbr}。`);
+  const name = venue.abbr || venue.fullName;
+  alertUser(win, `已为 ${items.length} 个条目设置为 CCF ${venue.rank} | ${name}。`);
 }
 
 async function selectManualVenue(win: Window) {
@@ -512,9 +513,11 @@ function appendBrowseMenu(doc: Document, win: Window, popup: Element) {
           if (!venues?.length) continue;
           const rankPopup = appendMenuSubmenu(doc, categoryPopup, `CCF ${rank}`).popup;
           for (const venue of venues) {
-            const label = (abbrCounts.get(venue.abbr) || 0) > 1
-              ? `${venue.abbr} - ${venue.fullName}`
-              : venue.abbr;
+            const baseName = venue.abbr || venue.fullName;
+            const label =
+              venue.abbr && (abbrCounts.get(venue.abbr) || 0) > 1
+                ? `${venue.abbr} - ${venue.fullName}`
+                : baseName;
             const item = appendMenuItem(doc, rankPopup, label, () => {
               const items = getSelectedRegularItems(win);
               if (!items.length) alertUser(win, text.noSelection);
@@ -541,7 +544,9 @@ function appendRankingMenu(doc: Document, win: Window, root: Element, ranking: R
   const pending = appendMenuItem(doc, popup, isCCF ? text.ccfPending : text.casPending, () =>
     void refreshSelected(win, { rankings, pendingOnly: true }),
   );
-  const clear = appendMenuItem(doc, popup, text.clearAndRefresh, replaceCachedStates);
+  const clear = appendMenuItem(doc, popup, text.clearAndRefresh, () =>
+    void refreshSelected(win, { rankings }),
+  );
   const cancel = appendMenuItem(doc, popup, text.cancelRefresh, () => cancelActiveRefresh(ranking));
 
   popup.appendChild(doc.createXULElement("menuseparator"));

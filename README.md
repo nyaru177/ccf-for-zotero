@@ -11,12 +11,12 @@
 
 <p align="center">
   <a href="https://github.com/nyaru177/ccf-for-zotero/releases/latest"><img src="https://img.shields.io/github/v/release/nyaru177/ccf-for-zotero?style=flat-square&label=release" alt="Latest release"></a>
-  <a href="https://github.com/nyaru177/ccf-for-zotero/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/nyaru177/ccf-for-zotero/ci.yml?branch=v0.2-cas&style=flat-square&label=CI" alt="CI status"></a>
+  <a href="https://github.com/nyaru177/ccf-for-zotero/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/nyaru177/ccf-for-zotero/ci.yml?branch=main&style=flat-square&label=CI" alt="CI status"></a>
   <img src="https://img.shields.io/badge/Zotero-10.x-CC2936?style=flat-square&logo=zotero&logoColor=white" alt="Zotero 10">
   <img src="https://img.shields.io/github/license/nyaru177/ccf-for-zotero?style=flat-square" alt="License">
 </p>
 
-当前版本：`0.2.6`
+当前版本：`0.2.7`
 
 ## 界面预览
 
@@ -44,7 +44,7 @@
 
 ## 安装
 
-1. 前往 [Releases](https://github.com/nyaru177/ccf-for-zotero/releases) 下载 `ccf-for-zotero-0.2.6-zotero10.xpi`。
+1. 前往 [Releases](https://github.com/nyaru177/ccf-for-zotero/releases) 下载 `ccf-for-zotero-0.2.7-zotero10.xpi`。
 2. 打开 Zotero，进入 `工具` -> `插件`。
 3. 点击右上角齿轮，选择 `Install Add-on From File...`。
 4. 选择下载的 `.xpi` 文件，安装后重启 Zotero。
@@ -61,15 +61,19 @@
 
 | 显示 | 含义 |
 | --- | --- |
-| `CCF A/B/C` | 命中 CCF 国际推荐目录 |
+| `CCF A/B/C` | 命中 CCF 国际推荐目录（正式主会/期刊，实线实底徽章） |
 | `CCF T1/T2/T3` | 命中 CCF 计算领域高质量科技期刊目录 |
+| `A-F / B-F / C-F` | 非主会 Findings 辅助标记（浅色实线徽章，不计入正式目录） |
+| `A-W / B-W / C-W` | 非主会 Workshop 辅助标记（浅色虚线徽章，不计入正式目录） |
+| `A-S / A-D / A-I / A-EA` | 非主会 Short / Demo / Industry / Extended Abstract 辅助标记 |
 | `CCF None` | 已识别出出版物，但不在当前 CCF 目录中 |
 | `CAS 1区/2区/3区/4区` | 命中内置 CAS 期刊分区快照 |
+| `CAS 待确认` | 存在多本同名候选期刊，需补充 ISSN 或手动选择 |
 | `CAS None` | 已识别为期刊，但当前快照中没有对应记录 |
 | `N/A` | 条目不是期刊，CAS 不适用 |
 | `Unknown` | 当前元数据不足以确定出版物身份 |
 
-`CCF A/B/C` 与 `CCF T1/T2/T3` 属于两套不同目录，插件不会将它们互相换算。
+`CCF A/B/C` 与 `CCF T1/T2/T3` 属于两套不同目录，插件不会将它们互相换算。Findings、Workshop 等非主会论文在严格统计中仍为未收录（`officialRank` 为空）；可在设置页切换「严格目录 / 增强标记（默认）/ 自定义参考等级（带 `*` 标记）」三种显示模式。窄列下徽章会自动缩写为 `A`、`A-F`、`1区` 等核心等级。
 
 ## 手动设置
 

@@ -17,11 +17,31 @@ import { getStoredState } from "./storage";
 import { softRefreshItemsView } from "./viewRefresh";
 
 const DEBOUNCE_INTERVAL = 600;
+const YIELD_BUDGET_MS = 25;
+const AUTO_SAVE_BATCH_SIZE = 250;
 const pendingIDs = new Set<number>();
 let generation = 0;
 let enabled = false;
 let processing = false;
 let cancelTimer: (() => void) | undefined;
+
+function nowMs(): number {
+  return typeof performance !== "undefined" && typeof performance.now === "function"
+    ? performance.now()
+    : Date.now();
+}
+
+function yieldControl(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof setTimeout === "function") {
+      setTimeout(resolve, 0);
+    } else {
+      const win = Zotero.getMainWindow?.();
+      if (win?.setTimeout) win.setTimeout(resolve, 0);
+      else resolve();
+    }
+  });
+}
 
 function isCurrent(runGeneration: number): boolean {
   return enabled && generation === runGeneration && !Zotero.closing;
@@ -48,16 +68,29 @@ function schedule() {
 }
 
 async function getQueuedItems(ids: number[]): Promise<Zotero.Item[]> {
-  const items = typeof Zotero.Items.getAsync === "function"
-    ? await Zotero.Items.getAsync(ids)
-    : Zotero.Items.get(ids);
+  const items =
+    typeof Zotero.Items.getAsync === "function"
+      ? await Zotero.Items.getAsync(ids)
+      : Zotero.Items.get(ids);
   return items.filter(isRegularTopLevelItem);
 }
 
 async function classifyItems(items: Zotero.Item[], runGeneration: number) {
   const updated = new Set<Zotero.Item>();
   const shouldCancel = () => !isCurrent(runGeneration);
-  const options = { saveBatchSize: 50, preserveManual: true, shouldCancel };
+  let lastYieldAt = nowMs();
+  const onProgress = async (done: number, total: number) => {
+    if (done < total && !shouldCancel() && nowMs() - lastYieldAt >= YIELD_BUDGET_MS) {
+      await yieldControl();
+      lastYieldAt = nowMs();
+    }
+  };
+  const options = {
+    saveBatchSize: AUTO_SAVE_BATCH_SIZE,
+    preserveManual: true,
+    shouldCancel,
+    onProgress,
+  };
   const fingerprintOptions = { validateInputFingerprint: true };
 
   try {
@@ -123,6 +156,10 @@ async function processQueue(runGeneration: number) {
 
 export function startAutoSync(): void {
   enabled = true;
+}
+
+export function isAutoSyncRunning(): boolean {
+  return processing;
 }
 
 export function enqueueAutoClassifyItems(ids: Array<string | number>): void {

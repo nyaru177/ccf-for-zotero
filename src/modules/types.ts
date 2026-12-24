@@ -1,6 +1,34 @@
 export type CCFKind = "conference" | "journal";
 export type CCFRank = "A" | "B" | "C" | "T1" | "T2" | "T3";
 
+export type VenueTrackType =
+  | "main"
+  | "findings"
+  | "workshop"
+  | "short"
+  | "demo"
+  | "industry"
+  | "extended"
+  | "unknown";
+
+export type NonMainDisplayMode = "strict" | "enhanced" | "custom";
+export type CustomTrackPolicy = "downgrade-1" | "tag-only" | "strict-none";
+
+export interface CustomTrackPolicies {
+  findings: CustomTrackPolicy;
+  workshop: CustomTrackPolicy;
+  short: CustomTrackPolicy;
+  demo: CustomTrackPolicy;
+}
+
+export interface NonMainDisplaySettings {
+  nonMainDisplayMode: NonMainDisplayMode;
+  customTrackPolicies: CustomTrackPolicies;
+  distinguishNonMainInList: boolean;
+  showParentVenueInTooltip: boolean;
+  includeNonMainInSort: boolean;
+}
+
 export interface CCFVenue {
   kind: CCFKind;
   abbr: string;
@@ -33,6 +61,14 @@ export interface ItemRankState {
   status: RankStatus;
   source: "auto" | "manual";
   rank?: CCFRank;
+  officialRank?: CCFRank;
+  parentRank?: CCFRank;
+  parentAbbr?: string;
+  parentFullName?: string;
+  parentCategory?: string;
+  trackType?: VenueTrackType;
+  evidence?: string[];
+  secondaryCatalog?: string;
   abbr?: string;
   fullName?: string;
   category?: string;
@@ -66,6 +102,14 @@ export interface MatchResult {
   source: "auto" | "manual";
   venueText?: string;
   rank?: CCFRank;
+  officialRank?: CCFRank;
+  parentRank?: CCFRank;
+  parentAbbr?: string;
+  parentFullName?: string;
+  parentCategory?: string;
+  trackType?: VenueTrackType;
+  evidence?: string[];
+  secondaryCatalog?: string;
   abbr?: string;
   fullName?: string;
   category?: string;

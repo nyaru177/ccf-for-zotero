@@ -210,9 +210,17 @@ describe("CCF/CAS menu", () => {
         ["CAS", casPopup(popup), "搜索期刊并手动设置...", "手动标记为 CAS None"],
       ] as const) {
         assert.deepEqual(submenu.children.map(({ label }) => label), [
-          "刷新所选条目", `只刷新 Unknown / ${ranking} None`, "清除缓存并重新识别",
-          "取消当前刷新", "menuseparator", "显示识别诊断", manual, secondManual,
-          "menuseparator", "忽略所选条目", "恢复自动匹配",
+          "刷新所选条目",
+          `只刷新 Unknown / ${ranking} None`,
+          "强制重新识别自动结果（保留手动）",
+          "取消当前刷新",
+          "menuseparator",
+          "显示识别诊断",
+          manual,
+          secondManual,
+          "menuseparator",
+          "忽略所选条目",
+          "恢复自动匹配（移除手动与忽略）",
         ]);
       }
     }
@@ -381,13 +389,18 @@ describe("CCF/CAS menu", () => {
       assert.equal(refresh.disabled, true);
       assert.equal(popup.child(refreshPending).disabled, true);
       for (const submenu of [ccf, cas]) {
-        for (const label of ["刷新所选条目", "清除缓存并重新识别", "恢复自动匹配", "取消当前刷新"]) {
+        for (const label of [
+          "刷新所选条目",
+          "强制重新识别自动结果（保留手动）",
+          "恢复自动匹配（移除手动与忽略）",
+          "取消当前刷新",
+        ]) {
           assert.equal(submenu.child(label).disabled, true);
         }
       }
       assert.equal(taskPopup(popup).child("取消当前刷新").disabled, true);
       const writes = env.write.mock.callCount();
-      cas.child("恢复自动匹配").command();
+      cas.child("恢复自动匹配（移除手动与忽略）").command();
       assert.equal(env.write.mock.callCount(), writes);
       assert.match(target.alert.mock.calls.at(-1)?.arguments[0] || "", /已有识别任务/);
     } finally {
@@ -403,9 +416,17 @@ describe("CCF/CAS menu", () => {
     assert.equal(getStoredState(item)?.status, "ignored");
     assert.equal(getStoredCASState(item, version)?.status, "ignored");
 
-    cas.child("恢复自动匹配").command();
+    // Force-reclassify auto action must preserve manual & ignored entries.
+    ccf.child("强制重新识别自动结果（保留手动）").command();
     await setImmediate();
-    ccf.child("恢复自动匹配").command();
+    cas.child("强制重新识别自动结果（保留手动）").command();
+    await setImmediate();
+    assert.equal(getStoredState(item)?.status, "ignored");
+    assert.equal(getStoredCASState(item, version)?.status, "ignored");
+
+    cas.child("恢复自动匹配（移除手动与忽略）").command();
+    await setImmediate();
+    ccf.child("恢复自动匹配（移除手动与忽略）").command();
     await setImmediate();
     assert.equal(getStoredCASState(item, version)?.source, "auto");
     assert.equal(getStoredState(item)?.source, "auto");

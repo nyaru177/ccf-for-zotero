@@ -57,6 +57,7 @@ export function bindSelectorResults<T>({
   renderOption,
   resultSummary,
   onApply,
+  emptyMessage = NO_MATCHES,
 }: {
   win: Window;
   queryInput: HTMLInputElement;
@@ -67,6 +68,7 @@ export function bindSelectorResults<T>({
   renderOption: (value: T) => HTMLElement;
   resultSummary: (count: number) => string;
   onApply: (value: T) => void;
+  emptyMessage?: string;
 }) {
   const applyButton = win.document.getElementById("apply") as HTMLButtonElement | null;
   let options: ReturnType<typeof search> = [];
@@ -110,7 +112,7 @@ export function bindSelectorResults<T>({
   function promptSelection() {
     status.textContent = options.length
       ? `当前显示 ${options.length} 项候选，请点击或再按 Enter 确认选择。`
-      : NO_MATCHES;
+      : emptyMessage;
   }
 
   function apply() {
@@ -127,7 +129,7 @@ export function bindSelectorResults<T>({
       renderedQuery.trim() && (uniqueExactMatch || options.length === 1) ? 0 : -1;
 
     meta.textContent = options.length ? resultSummary(options.length) : "没有匹配的候选。";
-    status.textContent = options.length ? "" : NO_MATCHES;
+    status.textContent = options.length ? "" : emptyMessage;
     list.textContent = "";
     rows = options.map(({ value }, index) => {
       const row = renderOption(value);

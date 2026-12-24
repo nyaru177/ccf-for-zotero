@@ -26,6 +26,16 @@ function text(value) {
   return String(value).trim();
 }
 
+function isValidISSNChecksum(value) {
+  const compact = text(value).toUpperCase().replace(/[^0-9X]/g, "");
+  if (!/^[0-9]{7}[0-9X]$/.test(compact)) return false;
+  let sum = 0;
+  for (let i = 0; i < 8; i++) {
+    sum += (8 - i) * (compact[i] === "X" ? 10 : Number(compact[i]));
+  }
+  return sum % 11 === 0;
+}
+
 function normalizeISSN(value) {
   const normalized = text(value).toUpperCase().replace(/[^0-9X]/g, "");
   return /^[0-9]{7}[0-9X]$/.test(normalized) ? normalized : "";
@@ -188,6 +198,7 @@ let journalsWithMajor = 0;
 let journalsWithMinor = 0;
 let topCount = 0;
 let warnedCount = 0;
+let invalidChecksumCount = 0;
 
 for (const [index, journal] of journals.entries()) {
   const label = text(journal?.key) || text(journal?.title) || `row ${index + 1}`;
@@ -204,6 +215,10 @@ for (const [index, journal] of journals.entries()) {
     if (!normalized) {
       errors.push(`${label}: invalid ISSN/eISSN "${value}"`);
       continue;
+    }
+    if (!isValidISSNChecksum(normalized)) {
+      invalidChecksumCount += 1;
+      warnings.push(`${label}: ISSN/eISSN "${value}" failed mod-11 checksum`);
     }
     issns.push(normalized);
     pushMap(byISSN, normalized, label);
@@ -285,6 +300,7 @@ console.log(
     `zones 1/2/3/4=${zoneCounts[1]}/${zoneCounts[2]}/${zoneCounts[3]}/${zoneCounts[4]}`,
     `top=${topCount}`,
     `warned=${warnedCount}`,
+    `checksumWarnings=${invalidChecksumCount}`,
     `status=${catalog.dataStatus}`,
   ].join(" "),
 );

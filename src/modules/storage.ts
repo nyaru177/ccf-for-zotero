@@ -15,10 +15,7 @@ interface StateStore {
 
 let storeCache: StateStore | undefined;
 const invalidatedItemIDs = new Set<string>();
-
-function emptyStore(): StateStore {
-  return { version: STORE_VERSION, items: {} };
-}
+const verifiedItemKeys = new Set<string>();
 
 function readStoreFromPrefs(): StateStore {
   const parsed = readJSONPreference<Partial<StateStore>>(STORE_KEY, {});
@@ -47,6 +44,7 @@ export function getItemKey(item: Zotero.Item): string {
 export function clearStorageMemoryCache() {
   storeCache = undefined;
   invalidatedItemIDs.clear();
+  verifiedItemKeys.clear();
 }
 
 export interface GetStoredStateOptions {
@@ -55,7 +53,12 @@ export interface GetStoredStateOptions {
 
 export function invalidateItemStates(ids: Array<string | number>) {
   for (const id of ids) {
-    invalidatedItemIDs.add(String(id));
+    const idStr = String(id);
+    invalidatedItemIDs.add(idStr);
+    const suffix = `:${idStr}`;
+    for (const key of verifiedItemKeys) {
+      if (key.endsWith(suffix)) verifiedItemKeys.delete(key);
+    }
   }
 }
 
@@ -67,7 +70,8 @@ export function getStoredState(
   item: Zotero.Item,
   options: GetStoredStateOptions = {},
 ): ItemRankState | undefined {
-  const state = getCachedRankState(item);
+  const itemKey = getItemKey(item);
+  const state = loadStore().items[itemKey];
   const itemID = String(item.id);
   if (!state || state.source === "manual") {
     invalidatedItemIDs.delete(itemID);
@@ -78,15 +82,26 @@ export function getStoredState(
     state.matcherVersion !== getMatcherVersion()
   ) return undefined;
 
-  // A modify notification requests a fingerprint check even on the column path.
+  // Verify each automatic cache entry at least once per session (surviving restarts),
+  // as well as after modify notifications or explicit validation requests.
   const invalidated = invalidatedItemIDs.has(itemID);
-  if (invalidated || options.validateInputFingerprint !== false) {
+  const needsCheck =
+    invalidated ||
+    options.validateInputFingerprint !== false ||
+    !verifiedItemKeys.has(itemKey);
+  if (needsCheck) {
     if (state.inputFingerprint) {
-      if (state.inputFingerprint !== getItemInputFingerprint(item)) return undefined;
+      if (state.inputFingerprint !== getItemInputFingerprint(item)) {
+        verifiedItemKeys.delete(itemKey);
+        return undefined;
+      }
+      invalidatedItemIDs.delete(itemID);
+      verifiedItemKeys.add(itemKey);
     } else if (invalidated) {
       return undefined;
+    } else {
+      verifiedItemKeys.add(itemKey);
     }
-    invalidatedItemIDs.delete(itemID);
   }
   return state;
 }
@@ -106,6 +121,8 @@ export function saveMatchResults(
   const updatedAt = new Date().toISOString();
   const catalogVersion = getCatalogVersion();
   const matcherVersion = getMatcherVersion();
+  const savedKeys: string[] = [];
+  const savedIDs: string[] = [];
   let changed = false;
   for (const { item, result, inputFingerprint } of entries) {
     const itemKey = getItemKey(item);
@@ -115,6 +132,14 @@ export function saveMatchResults(
       status: result.status,
       source: result.source,
       rank: result.rank,
+      officialRank: result.officialRank,
+      parentRank: result.parentRank,
+      parentAbbr: result.parentAbbr,
+      parentFullName: result.parentFullName,
+      parentCategory: result.parentCategory,
+      trackType: result.trackType,
+      evidence: result.evidence,
+      secondaryCatalog: result.secondaryCatalog,
       abbr: result.abbr,
       fullName: result.fullName,
       category: result.category,
@@ -128,9 +153,15 @@ export function saveMatchResults(
       matcherVersion,
       updatedAt,
     };
+    savedKeys.push(itemKey);
+    savedIDs.push(String(item.id));
     changed = true;
   }
-  if (changed) saveStore({ ...store, items });
+  if (changed) {
+    saveStore({ ...store, items });
+    for (const id of savedIDs) invalidatedItemIDs.delete(id);
+    for (const key of savedKeys) verifiedItemKeys.add(key);
+  }
 }
 
 export function saveManualMatch(item: Zotero.Item, result: MatchResult) {
@@ -151,18 +182,24 @@ export function ignoreItem(item: Zotero.Item) {
 }
 
 export function ignoreItems(items: Zotero.Item[]) {
+  if (items.length === 0) return;
   const store = loadStore();
+  const nextItems = { ...store.items };
   const updatedAt = new Date().toISOString();
   for (const item of items) {
     const itemKey = getItemKey(item);
-    store.items[itemKey] = {
+    nextItems[itemKey] = {
       itemKey,
       status: "ignored",
       source: "manual",
       updatedAt,
     };
   }
-  saveStore(store);
+  saveStore({ ...store, items: nextItems });
+  for (const item of items) {
+    invalidatedItemIDs.delete(String(item.id));
+    verifiedItemKeys.delete(getItemKey(item));
+  }
 }
 
 export function clearItemState(item: Zotero.Item) {
@@ -170,11 +207,24 @@ export function clearItemState(item: Zotero.Item) {
 }
 
 export function clearItemStates(items: Zotero.Item[]) {
+  if (items.length === 0) return;
   const store = loadStore();
+  const nextItems = { ...store.items };
+  let changed = false;
   for (const item of items) {
-    delete store.items[getItemKey(item)];
+    const itemKey = getItemKey(item);
+    if (itemKey in nextItems) {
+      delete nextItems[itemKey];
+      changed = true;
+    }
   }
-  saveStore(store);
+  if (changed) {
+    saveStore({ ...store, items: nextItems });
+    for (const item of items) {
+      invalidatedItemIDs.delete(String(item.id));
+      verifiedItemKeys.delete(getItemKey(item));
+    }
+  }
 }
 
 export function getCCFCacheStatistics() {
@@ -182,5 +232,7 @@ export function getCCFCacheStatistics() {
 }
 
 export function clearAutoItemStates(): number {
-  return clearAutomaticStates(loadStore(), saveStore);
+  const cleared = clearAutomaticStates(loadStore(), saveStore);
+  if (cleared > 0) verifiedItemKeys.clear();
+  return cleared;
 }

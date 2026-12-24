@@ -13,6 +13,10 @@ import {
   startInitialization,
 } from "./initialization";
 import type {
+  CustomTrackPolicies,
+  NonMainDisplayMode,
+} from "./types";
+import type {
   clearAutoCaches,
   getCacheStatistics,
   getCatalogInfo,
@@ -30,7 +34,23 @@ const IDLE_POLL_INTERVAL = 1000;
 const SETTING_CONTROLS = {
   autoClassifyNewItems: "ccf-pref-auto-classify",
   startupWarmupEnabled: "ccf-pref-startup-warmup",
+  distinguishNonMainInList: "ccf-pref-distinguish-non-main",
+  showParentVenueInTooltip: "ccf-pref-show-parent-tooltip",
+  includeNonMainInSort: "ccf-pref-include-non-main-sort",
 } as const;
+
+const NON_MAIN_MODE_RADIOS: ReadonlyArray<{ mode: NonMainDisplayMode; id: string }> = [
+  { mode: "strict", id: "ccf-pref-non-main-mode-strict" },
+  { mode: "enhanced", id: "ccf-pref-non-main-mode-enhanced" },
+  { mode: "custom", id: "ccf-pref-non-main-mode-custom" },
+];
+
+const CUSTOM_POLICY_SELECTS: ReadonlyArray<{ key: keyof CustomTrackPolicies; id: string }> = [
+  { key: "findings", id: "ccf-pref-custom-findings" },
+  { key: "workshop", id: "ccf-pref-custom-workshop" },
+  { key: "short", id: "ccf-pref-custom-short" },
+  { key: "demo", id: "ccf-pref-custom-demo" },
+];
 
 export interface InitializationPreferencesAPI {
   getInitializationState: typeof getInitializationState;
@@ -291,9 +311,11 @@ function setProgress(
 function formatSummary(progress: InitializationProgress): string {
   const ccf = progress.summary.ccf;
   const cas = progress.summary.cas;
+  const nonMain = ccf.nonMain ? `，非主会 ${ccf.nonMain}` : "";
   return (
     "CCF：匹配 " +
     ccf.matched +
+    nonMain +
     "，None " +
     ccf.none +
     "，Preprint " +
@@ -337,7 +359,7 @@ function formatError(error: unknown): string {
 function renderProgress(
   root: Element,
   api: InitializationPreferencesAPI,
-): boolean {
+): { busy: boolean; status: InitializationProgress["status"] } {
   let progress: InitializationProgress;
   let running = false;
   try {
@@ -346,7 +368,7 @@ function renderProgress(
   } catch (error) {
     setText(root, "ccf-init-status", "无法读取初始化状态");
     setText(root, "ccf-init-detail", formatError(error));
-    return false;
+    return { busy: false, status: "error" };
   }
 
   setProgress(
@@ -363,11 +385,15 @@ function renderProgress(
     progress.stageTotal,
     progress.status,
   );
+  const completedZeroLabel =
+    progress.checkedCount && progress.checkedCount > 0
+      ? `已检查 ${progress.checkedCount} 篇 · 无需更新`
+      : "0/0 (100%)";
   const zeroTotalLabels = {
     idle: "空闲",
     running: "准备中",
     cancelling: "取消中",
-    completed: "0/0 (100%)",
+    completed: completedZeroLabel,
     cancelled: "已取消",
     error: "失败",
   };
@@ -395,7 +421,7 @@ function renderProgress(
     "ccf-init-cancel",
     !running || progress.status === "cancelling",
   );
-  return busy;
+  return { busy, status: progress.status };
 }
 
 function renderSettings(
@@ -403,7 +429,26 @@ function renderSettings(
   settings: ReturnType<typeof getPluginSettings>,
 ) {
   for (const key of Object.keys(SETTING_CONTROLS) as Array<keyof typeof SETTING_CONTROLS>) {
-    setChecked(root, SETTING_CONTROLS[key], settings[key]);
+    if (key in settings && typeof settings[key] === "boolean") {
+      setChecked(root, SETTING_CONTROLS[key], settings[key]);
+    }
+  }
+  const mode = settings.nonMainDisplayMode || "enhanced";
+  for (const entry of NON_MAIN_MODE_RADIOS) {
+    setChecked(root, entry.id, mode === entry.mode);
+  }
+  setAttribute(
+    getControl(root, "ccf-pref-custom-panel"),
+    "hidden",
+    mode === "custom" ? null : "hidden",
+  );
+  const policies = settings.customTrackPolicies;
+  if (policies) {
+    for (const entry of CUSTOM_POLICY_SELECTS) {
+      if (policies[entry.key]) {
+        setValue(root, entry.id, policies[entry.key]);
+      }
+    }
   }
 }
 
@@ -411,7 +456,7 @@ function renderCacheInfo(root: Element, api: InitializationPreferencesAPI) {
   const stats = api.getCacheStatistics();
   const formatStats = ({ total, auto, manual }: typeof stats.ccf) =>
     `共 ${total} 条，自动 ${auto} 条，手动及忽略 ${manual} 条`;
-  setText(root, "ccf-cache-stats", `CCF ${formatStats(stats.ccf)}｜CAS ${formatStats(stats.cas)}`);
+  setText(root, "ccf-cache-stats", `全库缓存：CCF ${formatStats(stats.ccf)}｜CAS ${formatStats(stats.cas)}`);
 
   const { ccf, cas } = api.getCatalogInfo();
   setText(
@@ -440,6 +485,7 @@ export function attachInitializationPreferences(
   const listeners: Array<() => void> = [];
   let timer: number | undefined;
   let tickInterval: number | undefined;
+  let lastStatus: InitializationProgress["status"] = "idle";
   let cleaned = false;
   let opened = false;
 
@@ -453,6 +499,13 @@ export function attachInitializationPreferences(
     timer = undefined;
     tickInterval = undefined;
   };
+  const refreshCacheInfo = () => {
+    try {
+      renderCacheInfo(root, api);
+    } catch (error) {
+      setText(root, "ccf-cache-action-status", formatError(error));
+    }
+  };
   const sync = () => {
     if (cleaned || isHidden()) {
       stopPolling();
@@ -463,18 +516,17 @@ export function attachInitializationPreferences(
       "ccf-init-selected-items-option",
       getInitializationScopeLabel(getSelectedCount(api, prefWindow)),
     );
-    const interval = renderProgress(root, api) ? PROGRESS_POLL_INTERVAL : IDLE_POLL_INTERVAL;
+    const { busy, status } = renderProgress(root, api);
+    const wasRunning = lastStatus === "running" || lastStatus === "cancelling";
+    const justFinished =
+      wasRunning && (status === "completed" || status === "cancelled" || status === "error");
+    lastStatus = status;
+    if (justFinished) refreshCacheInfo();
+    const interval = busy ? PROGRESS_POLL_INTERVAL : IDLE_POLL_INTERVAL;
     if (tickInterval !== interval) {
       stopPolling();
       timer = prefWindow.setInterval(sync, interval);
       tickInterval = interval;
-    }
-  };
-  const refreshCacheInfo = () => {
-    try {
-      renderCacheInfo(root, api);
-    } catch (error) {
-      setText(root, "ccf-cache-action-status", formatError(error));
     }
   };
   const show = () => {
@@ -506,11 +558,19 @@ export function attachInitializationPreferences(
       return;
     }
     setText(root, "ccf-init-validation", "");
-    void api.startInitialization(initializationConfig, prefWindow).then(sync, (error) => {
-      if (cleaned) return;
-      setText(root, "ccf-init-validation", formatError(error));
-      sync();
-    });
+    void api.startInitialization(initializationConfig, prefWindow).then(
+      () => {
+        if (cleaned) return;
+        refreshCacheInfo();
+        sync();
+      },
+      (error) => {
+        if (cleaned) return;
+        setText(root, "ccf-init-validation", formatError(error));
+        refreshCacheInfo();
+        sync();
+      },
+    );
     sync();
   };
 
@@ -525,6 +585,35 @@ export function attachInitializationPreferences(
         api.updatePluginSettings({ [key]: getChecked(root, id) });
       } catch (error) {
         log("Could not save CCF/CAS plugin settings", error);
+        show();
+      }
+    });
+  }
+  for (const entry of NON_MAIN_MODE_RADIOS) {
+    listen(getControl(root, entry.id), "change", () => {
+      if (!getChecked(root, entry.id)) return;
+      try {
+        const updated = api.updatePluginSettings({ nonMainDisplayMode: entry.mode });
+        renderSettings(root, updated);
+      } catch (error) {
+        log("Could not save non-main display mode", error);
+        show();
+      }
+    });
+  }
+  for (const entry of CUSTOM_POLICY_SELECTS) {
+    listen(getControl(root, entry.id), "change", () => {
+      const value = getControlValue(root, entry.id);
+      if (!value) return;
+      try {
+        api.updatePluginSettings({
+          customTrackPolicies: {
+            ...api.getPluginSettings().customTrackPolicies,
+            [entry.key]: value as CustomTrackPolicies[keyof CustomTrackPolicies],
+          },
+        });
+      } catch (error) {
+        log("Could not save custom track policy", error);
         show();
       }
     });

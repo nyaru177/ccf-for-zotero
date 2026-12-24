@@ -40,7 +40,7 @@ export interface InitializationState {
 }
 
 export interface InitializationSummary {
-  ccf: { matched: number; none: number; preprint: number; unknown: number };
+  ccf: { matched: number; none: number; nonMain?: number; preprint: number; unknown: number };
   cas: { matched: number; none: number; unknown: number; notApplicable: number };
 }
 
@@ -61,6 +61,10 @@ export interface InitializationProgress {
   stageDone: number;
   stageTotal: number;
   detail: string;
+  checkedCount?: number;
+  skippedCount?: number;
+  manualSkippedCount?: number;
+  scopeLabel?: string;
   summary: InitializationSummary;
   updatedAt?: string;
 }
@@ -325,16 +329,22 @@ async function filterItemsForInitialization<T>(
   job: InitializationJob,
   onProgress: (done: number, total: number, item: Zotero.Item) => void,
   win?: Window,
-): Promise<{ items: Zotero.Item[]; cancelled: boolean }> {
+): Promise<{ items: Zotero.Item[]; manualSkipped: number; cancelled: boolean }> {
   const result: Zotero.Item[] = [];
+  let manualSkipped = 0;
   for (let index = 0; index < items.length; index++) {
-    if (isJobCancelled(job)) return { items: result, cancelled: true };
+    if (isJobCancelled(job)) return { items: result, manualSkipped, cancelled: true };
     const item = items[index];
-    if (shouldProcessStoredState(getState(item) as any, mode)) result.push(item);
+    const state = getState(item) as { source?: string; status?: string } | undefined;
+    if (shouldProcessStoredState(state, mode)) {
+      result.push(item);
+    } else if (state?.source === "manual") {
+      manualSkipped += 1;
+    }
     onProgress(index + 1, items.length, item);
     if ((index + 1) % YIELD_EVERY === 0) await delay(win, 0);
   }
-  return { items: result, cancelled: false };
+  return { items: result, manualSkipped, cancelled: false };
 }
 
 function itemTitle(item: Zotero.Item): string {
@@ -406,9 +416,11 @@ function finishInitializationProgress(
 
 function countCCFResult(summary: InitializationSummary, result: MatchResult) {
   if (result.status === "matched") summary.ccf.matched += 1;
-  if (result.status === "none") summary.ccf.none += 1;
-  if (result.status === "preprint") summary.ccf.preprint += 1;
-  if (result.status === "unknown") summary.ccf.unknown += 1;
+  else if (result.status === "none" && result.trackType && result.trackType !== "main") {
+    summary.ccf.nonMain = (summary.ccf.nonMain || 0) + 1;
+  } else if (result.status === "none") summary.ccf.none += 1;
+  else if (result.status === "preprint") summary.ccf.preprint += 1;
+  else if (result.status === "unknown") summary.ccf.unknown += 1;
 }
 
 function countCASResult(summary: InitializationSummary, result: CASMatchResult) {
@@ -419,9 +431,11 @@ function countCASResult(summary: InitializationSummary, result: CASMatchResult) 
 }
 
 function summaryText(summary: InitializationSummary): string {
+  const nonMainPart = summary.ccf.nonMain ? ` / 非主会 ${summary.ccf.nonMain}` : "";
   return (
     "CCF 匹配 " +
     summary.ccf.matched +
+    nonMainPart +
     " / None " +
     summary.ccf.none +
     " / Unknown " +
@@ -435,6 +449,19 @@ function summaryText(summary: InitializationSummary): string {
     " / N/A " +
     summary.cas.notApplicable
   );
+}
+
+function resolveScopeLabel(scope: InitializationScope, win?: Window): string {
+  if (scope === "user-library") return "我的文库";
+  if (scope === "selected-items") return "当前选中";
+  try {
+    const collection = getMainPane(win)?.getSelectedCollection?.();
+    const name = typeof collection?.name === "string" ? collection.name.trim() : "";
+    if (name) return `集合「${name}」`;
+  } catch {
+    // Fall back to generic label when pane state is unavailable.
+  }
+  return "当前视图";
 }
 
 function isJobCancelled(job: InitializationJob): boolean {
@@ -531,6 +558,8 @@ async function runInitialization(
   let items: Zotero.Item[] = [];
   let ccfItems: Zotero.Item[] = [];
   let casItems: Zotero.Item[] = [];
+  let manualSkippedCount = 0;
+  let scopeLabel = resolveScopeLabel(config.scope, contextWindow);
   let overallDone = 0;
   let overallTotal = 0;
 
@@ -547,18 +576,42 @@ async function runInitialization(
       lastProjects: selectedProjects,
       lastOutcome: outcome === "completed" ? "completed" : "cancelled",
     });
+    const checkedCount = items.length;
+    const totalTasks = checkedCount * selectedProjects.length;
+    const skippedCount = Math.max(0, totalTasks - overallTotal);
+    let stage = outcome === "completed" ? "已完成" : "已取消";
+    let detail = "";
+    if (outcome === "completed" && overallTotal === 0) {
+      stage = "已完成（无需更新）";
+      detail =
+        config.mode === "pending-only"
+          ? `已检查 ${scopeLabel} 共 ${checkedCount} 篇文献，没有待确认结果需要刷新。`
+          : `已检查 ${scopeLabel} 共 ${checkedCount} 篇文献，已有有效结果，无需重复处理。`;
+    } else if (outcome === "completed") {
+      const preservedNote =
+        manualSkippedCount > 0 ? `，保留手动设置 ${manualSkippedCount} 项` : "";
+      detail = `已检查 ${scopeLabel} 共 ${checkedCount} 篇文献，更新 ${overallDone} 项${preservedNote}。 ${summaryText(summary)}`;
+    } else {
+      detail = `初始化已取消（已完成 ${overallDone}/${overallTotal}）。 ${summaryText(summary)}`;
+    }
     finishInitializationProgress(
       outcome === "completed" ? "completed" : "cancelled",
-      (outcome === "completed" ? "初始化完成。" : "初始化已取消。") +
-        " " +
-        summaryText(summary),
+      detail,
       summary,
     );
+    publishInitializationProgress({
+      stage,
+      checkedCount,
+      skippedCount,
+      manualSkippedCount,
+      scopeLabel,
+    });
     return outcome;
   };
 
   try {
     const win = getMainWindow(contextWindow);
+    scopeLabel = resolveScopeLabel(config.scope, win);
     const warmup = stopBackgroundWarmup();
     if (warmup) await warmup;
     if (isJobCancelled(job)) return finish("cancelled");
@@ -570,6 +623,10 @@ async function runInitialization(
       stage: "收集条目",
       stageDone: 0,
       stageTotal: 0,
+      checkedCount: 0,
+      skippedCount: 0,
+      manualSkippedCount: 0,
+      scopeLabel,
       detail: "正在收集普通顶层条目...",
       summary,
     });
@@ -620,6 +677,7 @@ async function runInitialization(
         win,
       );
       ccfItems = filtered.items;
+      manualSkippedCount += filtered.manualSkipped;
       if (filtered.cancelled) job.cancelRequested = true;
     }
 
@@ -665,6 +723,7 @@ async function runInitialization(
           win,
         );
         casItems = filtered.items;
+        manualSkippedCount += filtered.manualSkipped;
         if (filtered.cancelled) job.cancelRequested = true;
       }
     }

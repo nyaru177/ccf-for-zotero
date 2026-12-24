@@ -67,11 +67,23 @@ function formatResult(result: CASMatchResult): string {
       ...formatPlacementList("小类", result.minorPlacements),
       result.isTop ? "Top：是" : "",
       result.isWarned ? "预警：是" : "",
+      result.conflictReason === "issn-title-conflict" && result.candidateNames?.length
+        ? `冲突提示：ISSN 与刊名指向不同期刊（${result.candidateNames.join(" vs ")}）`
+        : "",
       ...formatEvidence(result),
       `置信度：${formatConfidence(result)}`,
     ]
       .filter(Boolean)
       .join("\n");
+  }
+
+  if (result.status === "not-listed" && result.conflictReason === "ambiguous") {
+    return [
+      `结果：CAS 待确认 | ${result.venueText || "Journal"}`,
+      ...(result.candidateNames?.length ? [`候选期刊：${result.candidateNames.join("；")}`] : []),
+      ...formatEvidence(result),
+      `置信度：${formatConfidence(result)}`,
+    ].join("\n");
   }
 
   if (result.status === "not-listed") {
@@ -112,6 +124,9 @@ function explainResult(result: CASMatchResult): string {
     return "原因：没有足够的期刊身份线索。CAS 优先使用 ISSN，其次使用刊名全称/简称。";
   }
   if (result.status === "not-listed") {
+    if (result.conflictReason === "ambiguous") {
+      return "原因：存在多本同名或重名候选期刊，现有线索无法唯一确认；请补充 ISSN 或手动选择。";
+    }
     return "原因：已识别为期刊，但未能从当前内置 CAS 快照唯一确认分区。";
   }
   return "原因：条目期刊身份命中当前内置 CAS 快照。";

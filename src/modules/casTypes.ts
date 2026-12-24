@@ -76,6 +76,8 @@ export interface CASMatchResult {
   matchedField?: string;
   matchedValue?: string;
   matchMethod?: string;
+  conflictReason?: "ambiguous" | "issn-title-conflict";
+  candidateNames?: string[];
   confidence?: number;
   catalogVersion?: string;
 }
