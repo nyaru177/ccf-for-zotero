@@ -195,7 +195,9 @@
   white-space: nowrap;
 }
 
-#ccf-init-root .ccf-progress-section[data-status="error"] .ccf-detail {
+#ccf-init-root .ccf-progress-section[data-status="error"] .ccf-detail,
+#ccf-init-root .ccf-progress-section[data-status="completed"] .ccf-detail,
+#ccf-init-root .ccf-progress-section[data-status="cancelled"] .ccf-detail {
   white-space: normal;
   overflow-wrap: anywhere;
 }

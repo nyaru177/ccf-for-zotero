@@ -67,6 +67,8 @@ export interface ItemRankState {
   parentFullName?: string;
   parentCategory?: string;
   trackType?: VenueTrackType;
+  conflictReason?: "ambiguous" | "parent-conflict";
+  candidateNames?: string[];
   evidence?: string[];
   secondaryCatalog?: string;
   abbr?: string;
@@ -108,6 +110,8 @@ export interface MatchResult {
   parentFullName?: string;
   parentCategory?: string;
   trackType?: VenueTrackType;
+  conflictReason?: "ambiguous" | "parent-conflict";
+  candidateNames?: string[];
   evidence?: string[];
   secondaryCatalog?: string;
   abbr?: string;

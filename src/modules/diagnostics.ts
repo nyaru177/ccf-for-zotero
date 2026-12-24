@@ -81,8 +81,12 @@ function formatResult(result: MatchResult): string {
     const venueText = result.venueText || "n/a";
     return [
       `结果：${display}`,
-      ...(result.parentAbbr ? [`关联主会：${result.parentAbbr}${result.parentFullName && result.parentFullName !== result.parentAbbr ? `（${result.parentFullName}）` : ""}`] : []),
-      ...(result.parentRank ? [`主会等级：CCF ${result.parentRank}`] : []),
+      ...(result.conflictReason === "parent-conflict" && result.candidateNames?.length
+        ? [`冲突提示：主会线索不一致（${result.candidateNames.join(" vs ")}），已回退为仅标记类型`]
+        : [
+            ...(result.parentAbbr ? [`关联主会：${result.parentAbbr}${result.parentFullName && result.parentFullName !== result.parentAbbr ? `（${result.parentFullName}）` : ""}`] : []),
+            ...(result.parentRank ? [`主会等级：CCF ${result.parentRank}`] : []),
+          ]),
       `论文类型：${result.trackType}`,
       "目录状态：不计入 CCF 正式目录",
       `来源文本：${venueText}`,

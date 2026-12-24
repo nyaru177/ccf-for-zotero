@@ -17,6 +17,7 @@ import {
   getCacheStatistics,
   getCatalogInfo,
   getPluginSettings,
+  subscribeCacheChanges,
   updatePluginSettings,
 } from "./modules/pluginPrefs";
 import { createZToolkit } from "./utils/ztoolkit";
@@ -54,6 +55,7 @@ class Addon {
       getCacheStatistics,
       clearAutoCaches,
       getCatalogInfo,
+      subscribeCacheChanges,
       openPreferences: openPreferencesPane,
     };
   }

@@ -107,6 +107,8 @@ function toItemRankState(item: Zotero.Item, result: MatchResult): ItemRankState 
     parentFullName: result.parentFullName,
     parentCategory: result.parentCategory,
     trackType: result.trackType,
+    conflictReason: result.conflictReason,
+    candidateNames: result.candidateNames,
     evidence: result.evidence,
     secondaryCatalog: result.secondaryCatalog,
     abbr: result.abbr,

@@ -221,14 +221,14 @@ export function formatCASBadgeTiers(
     return {
       wide: display,
       medium: "待确认",
-      narrow: "待确认",
+      narrow: "待定",
     };
   }
   if (display.startsWith("CAS None | ")) {
     return {
       wide: display,
       medium: `None · ${display.slice("CAS None | ".length)}`,
-      narrow: "None",
+      narrow: "无",
     };
   }
   if (display === "N/A") {
@@ -257,15 +257,20 @@ function ensureCASColumnBadgeStyles(doc: Document): void {
       min-width: 0;
       vertical-align: middle;
     }
+    .cas-badge-container .cas-badge {
+      padding: 2px 7px;
+    }
     .cas-badge-container .cas-tier-med,
     .cas-badge-container .cas-tier-narrow {
       display: none;
     }
     @container (max-width: 116px) {
+      .cas-badge-container .cas-badge { padding: 2px 5px; }
       .cas-badge-container .cas-tier-wide { display: none; }
       .cas-badge-container .cas-tier-med { display: inline; }
     }
     @container (max-width: 68px) {
+      .cas-badge-container .cas-badge { padding: 1px 3px; font-size: 0.92em; }
       .cas-badge-container .cas-tier-med { display: none; }
       .cas-badge-container .cas-tier-narrow { display: inline; }
     }
@@ -332,11 +337,11 @@ export async function registerCASColumn() {
       container.style.verticalAlign = "middle";
 
       const badge = doc.createElement("span");
+      badge.className = "cas-badge";
       badge.style.display = "inline-block";
       badge.style.maxWidth = "100%";
       badge.style.minWidth = "0";
       badge.style.boxSizing = "border-box";
-      badge.style.padding = "2px 8px";
       badge.style.border = `1px ${colors.borderStyle} ${colors.border}`;
       badge.style.borderRadius = "6px";
       badge.style.backgroundColor = colors.background;

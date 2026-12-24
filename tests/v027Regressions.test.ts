@@ -289,7 +289,7 @@ describe("v0.2.7 regressions and non-main enhancements", () => {
     assert.deepEqual(formatCASBadgeTiers("CAS 待确认 | JCST"), {
       wide: "CAS 待确认 | JCST",
       medium: "待确认",
-      narrow: "待确认",
+      narrow: "待定",
     });
   });
 
@@ -507,5 +507,68 @@ describe("v0.2.7 regressions and non-main enhancements", () => {
     }
     const elapsed = performance.now() - start;
     assert.ok(elapsed < 1000, `expected 500 unmatched lookups < 1000ms, got ${elapsed.toFixed(1)}ms`);
+  });
+
+  it("handles v0.2.8 acceptance fixes: underscore/hyphen workshops, journal title suppression, parent conflicts, short findings, weak CAS guard, and narrow labels", async () => {
+    // P1-1: underscore / legacy CVF / hyphenated workshops must NOT match official A.
+    for (const item of [
+      makeItem({ proceedingsTitle: "CVPR", url: "https://openaccess.thecvf.com/content_CVPRW_2020/html/w1/Smith_Example_CVPRW_2020_paper.html" }, "conferencePaper"),
+      makeItem({ proceedingsTitle: "CVPR", url: "https://openaccess.thecvf.com/Smith_Example_CVPRW_2024_paper.pdf" }, "conferencePaper"),
+      makeItem({ proceedingsTitle: "ICCV", url: "https://openaccess.thecvf.com/content_ICCVW_2019/html/Smith_Example_ICCVW_2019_paper.html" }, "conferencePaper"),
+      makeItem({ proceedingsTitle: "CVPR-W", conferenceName: "CVPR" }, "conferencePaper"),
+      makeItem({ proceedingsTitle: "CVPR-W 2024", conferenceName: "CVPR" }, "conferencePaper"),
+    ]) {
+      const r = resolveItemRank(item);
+      assert.equal(r.status, "none");
+      assert.equal(r.trackType, "workshop");
+      assert.equal(r.officialRank, undefined);
+    }
+
+    // P1-2: journalArticle without venue fields must NEVER infer ACL from title.
+    for (const fields of [
+      { title: "Anterior cruciate ligament (ACL)", ISSN: "0028-0836" },
+      { title: "Anterior cruciate ligament (ACL)", extra: "ISSN: 0028-0836" },
+      { title: "Anterior cruciate ligament (ACL)" },
+    ]) {
+      const r = resolveItemRank(makeItem(fields, "journalArticle"));
+      assert.notEqual(r.abbr, "ACL");
+      assert.equal(r.status, "unknown");
+    }
+
+    // P1-3: conflicting non-main parent clues fall back to track-only + parent-conflict flag.
+    for (const item of [
+      makeItem({ proceedingsTitle: "CVPR Workshops", conferenceName: "ACL" }, "conferencePaper"),
+      makeItem({ proceedingsTitle: "Findings of ACL", conferenceName: "EMNLP" }, "conferencePaper"),
+      makeItem({ proceedingsTitle: "CVPR", DOI: "10.1109/ICCVW.2025.12345" }, "conferencePaper"),
+      makeItem({ proceedingsTitle: "ACL", DOI: "10.18653/v1/2024.findings-emnlp.10" }, "conferencePaper"),
+    ]) {
+      const r = resolveItemRank(item);
+      assert.equal(r.status, "none");
+      assert.equal(r.parentAbbr, undefined);
+      assert.equal(r.parentRank, undefined);
+      assert.equal(r.conflictReason, "parent-conflict");
+      const col = unpackColumnData(formatColumnDataForState(toRankState(r), enhancedSettings));
+      assert.match(col.title, /冲突提示：/);
+    }
+
+    // P3-2: short anchored "Findings ACL 2024" resolves parent ACL.
+    const shortFindings = resolveItemRank(makeItem({ proceedingsTitle: "Findings ACL 2024" }, "conferencePaper"));
+    assert.equal(shortFindings.trackType, "findings");
+    assert.equal(shortFindings.parentAbbr, "ACL");
+    assert.equal(shortFindings.parentRank, "A");
+
+    // P2-3: weak CAS normalization must not collapse "Journal of Nature" / "Journal of Science".
+    const catalog = await ensureCASCatalog();
+    const index = buildCASIndex(catalog);
+    for (const title of ["Journal of Nature", "Journal of Science"]) {
+      const r = matchCASItem(makeItem({ publicationTitle: title }), index);
+      assert.equal(r.status, "not-listed");
+    }
+
+    // P2-2: ultra-narrow tier labels fit tightly in 55-68 px columns.
+    assert.equal(formatCCFBadgeTiers("CCF None | Nature").narrow, "无");
+    assert.equal(formatCCFBadgeTiers("None · Findings | ACL").narrow, "无");
+    assert.equal(formatCASBadgeTiers("CAS None | Nature").narrow, "无");
+    assert.equal(formatCASBadgeTiers("CAS 待确认 | JCST").narrow, "待定");
   });
 });

@@ -55,7 +55,7 @@ const data: CCFDataFile = {
   source: `${internationalData.source}; ${chineseJournalData.source}`,
   venues: [...internationalData.venues, ...chineseJournalData.venues],
 };
-const MATCHER_VERSION = "0.2.7-venue-evidence";
+const MATCHER_VERSION = "0.2.8-venue-evidence";
 const MAX_LOOKUP_CACHE_SIZE = 2048;
 
 const journalTypes = /\b(journal|transactions|letters|annals|bulletin|magazine)\b/;
@@ -211,14 +211,18 @@ function stripBoilerplate(value: string): string {
     .trim();
 }
 
+const nonMainConfPattern =
+  "(?:cvpr|iccv|eccv|wacv|aaai|icml|neurips|nips|acl|emnlp|naacl|eacl|coling)";
+const workshopTokenRe = new RegExp(
+  `(?:^|[^a-z0-9])(?:${nonMainConfPattern}(?:[-_]?\\d{4})?[-_]?w\\d*|${nonMainConfPattern}w[-_]?\\d{4})(?=$|[^a-z0-9])`,
+  "i",
+);
+
 export function detectTrackType(value: string): NonMainTrackType | undefined {
   if (!value) return undefined;
   const normalized = normalizeText(value);
   if (/\bfindings\b/.test(normalized)) return "findings";
-  if (
-    /\bworkshops?\b/.test(normalized) ||
-    /\b(?:cvpr|iccv|eccv|wacv|aaai|icml|neurips|nips|acl|emnlp|naacl|eacl|coling)\s*\d{0,4}\s*w\b/i.test(value)
-  ) {
+  if (/\bworkshops?\b/.test(normalized) || workshopTokenRe.test(value)) {
     return "workshop";
   }
   if (/\b(?:extended abstracts?|companion|adjunct)\b/.test(normalized)) {
@@ -240,10 +244,7 @@ function getStrictNonMainMarkers(value: string): Set<string> {
   const normalized = normalizeText(value);
   const markers = new Set<string>();
   if (/\bfindings\b/.test(normalized)) markers.add("findings");
-  if (
-    /\bworkshops?\b/.test(normalized) ||
-    /\b(?:cvpr|iccv|eccv|wacv|aaai|icml|neurips|nips|acl|emnlp|naacl|eacl|coling)\s*\d{0,4}\s*w\b/i.test(value)
-  ) {
+  if (/\bworkshops?\b/.test(normalized) || workshopTokenRe.test(value)) {
     markers.add("workshop");
   }
   if (/\bcompanion\b/.test(normalized)) markers.add("companion");
@@ -1025,14 +1026,32 @@ function extractParentConferenceQueries(value: string): string[] {
   if (findingsAcl?.[1]) queries.push(findingsAcl[1]);
   else if (/^findings of acl\b/i.test(trimmed)) queries.push("ACL");
 
+  // 1b. Short anchored form: "Findings ACL 2024" / "Findings EMNLP" (whitelisted ACL family only)
+  const findingsShort = trimmed.match(
+    /^findings\s+(acl|emnlp|naacl|eacl|coling)(?:\s+20\d{2})?$/i,
+  );
+  if (findingsShort?.[1]) queries.push(findingsShort[1].toUpperCase());
+
   // 2. Findings of <CONF>
   const findingsGeneric = trimmed.match(/^findings of (?:the )?(.+)$/i);
   if (findingsGeneric?.[1]) {
     queries.push(findingsGeneric[1].replace(/\b20\d{2}\b/g, "").trim());
   }
 
-  // 3. Explicit workshop acronym tokens (e.g. CVPRW, ICCVW, ECCVW)
-  for (const match of trimmed.matchAll(/\b([A-Za-z]{2,10})\d{0,4}W\b/g)) {
+  // 3. Explicit workshop acronym tokens including hyphen/underscore forms (CVPRW, CVPR-W, content_CVPRW_2020, ICCVW)
+  const wsMatchRe = new RegExp(
+    `(?:^|[^A-Za-z0-9])(${nonMainConfPattern})(?:[-_]?\\d{4})?[-_]?w\\d*(?=$|[^A-Za-z0-9])`,
+    "gi",
+  );
+  for (const match of trimmed.matchAll(wsMatchRe)) {
+    const key = `${match[1].toUpperCase()}W`;
+    if (workshopParentMap[key]) queries.push(workshopParentMap[key]);
+  }
+  const wsYearRe = new RegExp(
+    `(?:^|[^A-Za-z0-9])(${nonMainConfPattern})w[-_]?\\d{4}(?=$|[^A-Za-z0-9])`,
+    "gi",
+  );
+  for (const match of trimmed.matchAll(wsYearRe)) {
     const key = `${match[1].toUpperCase()}W`;
     if (workshopParentMap[key]) queries.push(workshopParentMap[key]);
   }
@@ -1074,29 +1093,47 @@ function extractParentConferenceQueries(value: string): string[] {
   return [...new Set(queries.filter(Boolean))];
 }
 
-function resolveParentConference(candidates: VenueCandidate[]): CCFVenue | undefined {
-  // Priority 1: explicit conferenceName or direct clean conference candidates without track markers
+function resolveParentConference(candidates: VenueCandidate[]): {
+  parent?: CCFVenue;
+  conflictParents?: CCFVenue[];
+} {
   const ordered = [...candidates].sort(
     (a, b) => getFieldPriority(b.field) - getFieldPriority(a.field),
   );
+  const found = new Map<string, CCFVenue>();
+  const record = (venue?: CCFVenue) => {
+    if (!venue) return;
+    const key = normalizeText(venue.fullName);
+    if (!found.has(key)) found.set(key, venue);
+  };
 
   for (const candidate of ordered) {
     if (candidate.field === "title") continue;
-    if (detectTrackType(candidate.value)) continue;
-    const exact = lookupExactConference(candidate.value);
-    if (exact) return exact;
-  }
+    // Skip derived ":abbr" sub-candidates whose parent field already carries the real venue string
+    // (avoid double-counting or extracting an unrelated token from a non-main context).
+    if (candidate.field.endsWith(":abbr")) continue;
 
-  // Priority 2: derive parent conference strictly from non-main strings / identifiers
-  for (const candidate of ordered) {
-    if (candidate.field === "title") continue;
+    if (!detectTrackType(candidate.value)) {
+      const exact = lookupExactConference(candidate.value);
+      if (exact) {
+        record(exact);
+        continue;
+      }
+    }
+
     for (const query of extractParentConferenceQueries(candidate.value)) {
       const exact = lookupExactConference(query);
-      if (exact) return exact;
+      if (exact) {
+        record(exact);
+        break;
+      }
     }
   }
 
-  return undefined;
+  const uniqueParents = [...found.values()];
+  if (uniqueParents.length === 1) return { parent: uniqueParents[0] };
+  if (uniqueParents.length > 1) return { conflictParents: uniqueParents };
+  return {};
 }
 
 function pickItemTrackType(candidates: VenueCandidate[]): NonMainTrackType | undefined {
@@ -1115,11 +1152,12 @@ function collectEvidence(candidates: VenueCandidate[]): string[] {
     if (candidate.field === "title") continue;
     const value = candidate.value.trim();
     if (!value) continue;
-    if (candidate.field === "identifier:acl-anthology") {
-      if (!items.includes("ACL Anthology DOI")) items.push("ACL Anthology DOI");
-      if (!items.includes(value)) items.push(value);
-    } else if (!items.includes(value)) {
-      items.push(value);
+    const entry =
+      candidate.field === "identifier:acl-anthology"
+        ? `${value} (ACL Anthology DOI)`
+        : value;
+    if (!items.includes(entry)) {
+      items.push(entry);
     }
     if (items.length >= 4) break;
   }
@@ -1160,7 +1198,7 @@ export function matchCandidates(
     }
 
     // Rule B: Block official A/B/C rank inheritance and record structured parent conference info.
-    const parent = resolveParentConference(nonTitleCandidates);
+    const { parent, conflictParents } = resolveParentConference(nonTitleCandidates);
     const primaryNonMain =
       nonTitleCandidates.find((c) => detectTrackType(c.value) === itemTrackType) ||
       nonTitleCandidates.find((c) => c.field === "proceedingsTitle") ||
@@ -1168,6 +1206,22 @@ export function matchCandidates(
       nonTitleCandidates[0];
     const venueText = primaryNonMain?.value || trackLabels[itemTrackType];
     const label = trackLabels[itemTrackType];
+    if (conflictParents?.length) {
+      const names = conflictParents.map((p) => p.abbr || p.fullName).join(" vs ");
+      return {
+        status: "none",
+        source: "auto",
+        venueText,
+        trackType: itemTrackType,
+        conflictReason: "parent-conflict",
+        candidateNames: conflictParents.map((p) => `${p.abbr || p.fullName} (CCF ${p.rank})`),
+        matchedField: primaryNonMain?.field,
+        matchedValue: primaryNonMain?.value,
+        confidence: 0.4,
+        matchMethod: `非主会论文（${label}），主会线索存在冲突（${names}），已回退为仅标记类型`,
+        evidence: collectEvidence(nonTitleCandidates),
+      };
+    }
     return {
       status: "none",
       source: "auto",
@@ -1197,7 +1251,12 @@ export function matchCandidates(
     | undefined;
 
   for (const candidate of venueCandidates) {
-    if (candidate.field === "title" && (isPreprint || formalVenue)) continue;
+    if (
+      candidate.field === "title" &&
+      (isPreprint || formalVenue || resolution?.itemType === "journalArticle")
+    ) {
+      continue;
+    }
     const outcome = lookupVenueCached(candidate.value, candidate.kindHint);
     if (!outcome) continue;
 
@@ -1248,6 +1307,8 @@ export function matchCandidates(
       status: "none",
       source: "auto",
       venueText: firstAmbiguous.venueText,
+      conflictReason: "ambiguous",
+      candidateNames: firstAmbiguous.candidates.slice(0, 4).map((c) => `${c.fullName} (CCF ${c.rank})`),
       confidence: 0.4,
       matchedField: firstAmbiguous.candidate.field,
       matchedValue: firstAmbiguous.candidate.value,

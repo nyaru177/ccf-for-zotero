@@ -13,7 +13,7 @@ import {
   resolveJournalIdentityCandidates,
 } from "./journalIdentity";
 
-const CAS_MATCHER_VERSION = "0.2.7-cas-identity";
+const CAS_MATCHER_VERSION = "0.2.8-cas-identity";
 
 type JournalMap = Map<string, CASJournal[]>;
 
@@ -152,7 +152,14 @@ export function matchCASCandidates(
   for (const level of levels) {
     const hits = level.candidates.flatMap((candidate) => {
       const key = level.normalize(candidate.value);
-      const journals = key ? level.map.get(key) : undefined;
+      if (!key) return [];
+      // Guard weak normalized title matches (level 4): do not let stripping "journal of"
+      // collapse "Journal of Nature" / "Journal of Science" into single-word top journals.
+      if (level.normalize === normalizeJournalTitle && !key.includes(" ")) {
+        const exactWithoutThe = normalizeExactJournalTitle(candidate.value).replace(/^the\s+/, "");
+        if (exactWithoutThe !== key) return [];
+      }
+      const journals = level.map.get(key);
       const eligible = journals?.filter((journal) => !possible || possible.has(journal));
       return eligible?.length ? [{ candidate, journals: eligible }] : [];
     });

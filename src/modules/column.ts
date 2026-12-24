@@ -208,7 +208,11 @@ function buildNonMainTooltip(
   const meta = trackMeta[track];
   const header = state.parentAbbr ? `${state.parentAbbr} · ${meta.label}` : meta.label;
   const lines = [header];
-  if (settings.showParentVenueInTooltip && state.parentAbbr) {
+  if (state.conflictReason === "parent-conflict") {
+    lines.push(
+      `冲突提示：主会线索不一致（${state.candidateNames?.join(" vs ") || ""}），已回退为仅标记类型`,
+    );
+  } else if (settings.showParentVenueInTooltip && state.parentAbbr) {
     const parentLabel =
       state.parentFullName && state.parentFullName !== state.parentAbbr
         ? `${state.parentAbbr}（${state.parentFullName}）`
@@ -222,7 +226,7 @@ function buildNonMainTooltip(
   }
   lines.push("目录状态：不计入 CCF 正式目录");
   const evidenceText = state.evidence?.length
-    ? state.evidence.slice(0, 2).join("；")
+    ? state.evidence.slice(0, 3).join("；")
     : state.matchedField
       ? `${state.matchedField}${state.matchedValue ? ` · ${state.matchedValue}` : ""}`
       : state.matchMethod;
@@ -422,7 +426,7 @@ export function formatCCFBadgeTiers(display: string): {
     return {
       wide: display,
       medium: code ? `None · ${code}` : "None",
-      narrow: "None",
+      narrow: "无",
     };
   }
 
@@ -431,7 +435,7 @@ export function formatCCFBadgeTiers(display: string): {
     return {
       wide: display,
       medium: `None · ${venue}`,
-      narrow: "None",
+      narrow: "无",
     };
   }
 
@@ -474,15 +478,20 @@ function ensureColumnBadgeStyles(doc: Document): void {
       min-width: 0;
       vertical-align: middle;
     }
+    .ccf-badge-container .ccf-badge {
+      padding: 2px 7px;
+    }
     .ccf-badge-container .ccf-tier-med,
     .ccf-badge-container .ccf-tier-narrow {
       display: none;
     }
     @container (max-width: 112px) {
+      .ccf-badge-container .ccf-badge { padding: 2px 5px; }
       .ccf-badge-container .ccf-tier-wide { display: none; }
       .ccf-badge-container .ccf-tier-med { display: inline; }
     }
     @container (max-width: 68px) {
+      .ccf-badge-container .ccf-badge { padding: 1px 3px; font-size: 0.92em; }
       .ccf-badge-container .ccf-tier-med { display: none; }
       .ccf-badge-container .ccf-tier-narrow { display: inline; }
     }
@@ -544,14 +553,18 @@ export async function registerCCFColumn() {
       container.style.minWidth = "0";
       container.style.verticalAlign = "middle";
 
-      const colors = getBadgeColors(cellData.display);
+      const hasParentConflict = cellData.title.includes("冲突提示：");
+      const baseColors = getBadgeColors(cellData.display);
+      const colors = hasParentConflict
+        ? { background: "#fff7ed", color: "#9a3412", border: "#fdba74", borderStyle: "dashed" as const }
+        : baseColors;
       const tiers = formatCCFBadgeTiers(cellData.display);
       const badge = doc.createElement("span");
+      badge.className = "ccf-badge";
       badge.style.display = "inline-block";
       badge.style.maxWidth = "100%";
       badge.style.minWidth = "0";
       badge.style.boxSizing = "border-box";
-      badge.style.padding = "2px 8px";
       badge.style.border = `1px ${colors.borderStyle} ${colors.border}`;
       badge.style.borderRadius = "6px";
       badge.style.backgroundColor = colors.background;

@@ -4,6 +4,7 @@ import { CASItemState, CASMatchResult } from "./casTypes";
 import { getJournalInputFingerprint } from "./journalIdentity";
 import { readJSONPreference, writeJSONPreference } from "./preferenceStore";
 import { clearAutomaticStates, countCachedStates } from "./cacheStatistics";
+import { notifyCacheChanged } from "./cacheEvents";
 
 const CAS_STORE_KEY = `${config.prefsPrefix}.casState`;
 const CAS_STORE_VERSION = 1;
@@ -35,6 +36,7 @@ function loadCASStore(): CASStateStore {
 function saveCASStore(store: CASStateStore) {
   writeJSONPreference(CAS_STORE_KEY, store);
   casStoreCache = store;
+  notifyCacheChanged();
 }
 
 export function getCASItemKey(item: Zotero.Item): string {

@@ -4,6 +4,7 @@ import { ItemRankState, MatchResult } from "./types";
 import { getItemInputFingerprint } from "./venueResolver";
 import { readJSONPreference, writeJSONPreference } from "./preferenceStore";
 import { clearAutomaticStates, countCachedStates } from "./cacheStatistics";
+import { notifyCacheChanged } from "./cacheEvents";
 
 const STORE_KEY = `${config.prefsPrefix}.itemState`;
 const STORE_VERSION = 1;
@@ -35,6 +36,7 @@ function loadStore(): StateStore {
 function saveStore(store: StateStore) {
   writeJSONPreference(STORE_KEY, store);
   storeCache = store;
+  notifyCacheChanged();
 }
 
 export function getItemKey(item: Zotero.Item): string {
@@ -138,6 +140,8 @@ export function saveMatchResults(
       parentFullName: result.parentFullName,
       parentCategory: result.parentCategory,
       trackType: result.trackType,
+      conflictReason: result.conflictReason,
+      candidateNames: result.candidateNames,
       evidence: result.evidence,
       secondaryCatalog: result.secondaryCatalog,
       abbr: result.abbr,

@@ -41,7 +41,7 @@ export interface InitializationState {
 
 export interface InitializationSummary {
   ccf: { matched: number; none: number; nonMain?: number; preprint: number; unknown: number };
-  cas: { matched: number; none: number; unknown: number; notApplicable: number };
+  cas: { matched: number; none: number; ambiguous?: number; unknown: number; notApplicable: number };
 }
 
 export type InitializationOutcome = "deferred" | "completed" | "cancelled";
@@ -307,17 +307,30 @@ export function getSelectedInitializationItemCount(win?: Window): number {
 }
 
 export function shouldProcessStoredState(
-  state: { source?: string; status?: string } | undefined,
+  state: {
+    source?: string;
+    status?: string;
+    trackType?: string;
+    parentAbbr?: string;
+    conflictReason?: string;
+  } | undefined,
   mode: InitializationMode,
 ): boolean {
   if (mode === "force-auto") return !state || state.source !== "manual";
   if (mode === "pending-only") {
     if (!state || state.source === "manual") return !state;
-    return (
-      state.status === "unknown" ||
-      state.status === "none" ||
-      state.status === "not-listed"
-    );
+    if (state.status === "unknown") return true;
+    if (state.status === "none") {
+      // Already-resolved non-main tracks with an unambiguous parent are not pending.
+      const resolvedNonMain =
+        state.trackType &&
+        state.trackType !== "main" &&
+        state.trackType !== "unknown" &&
+        Boolean(state.parentAbbr) &&
+        !state.conflictReason;
+      return !resolvedNonMain;
+    }
+    return state.status === "not-listed";
   }
   return !state;
 }
@@ -425,13 +438,16 @@ function countCCFResult(summary: InitializationSummary, result: MatchResult) {
 
 function countCASResult(summary: InitializationSummary, result: CASMatchResult) {
   if (result.status === "matched") summary.cas.matched += 1;
-  if (result.status === "not-listed") summary.cas.none += 1;
-  if (result.status === "unknown") summary.cas.unknown += 1;
-  if (result.status === "not-applicable") summary.cas.notApplicable += 1;
+  else if (result.status === "not-listed" && result.conflictReason === "ambiguous") {
+    summary.cas.ambiguous = (summary.cas.ambiguous || 0) + 1;
+  } else if (result.status === "not-listed") summary.cas.none += 1;
+  else if (result.status === "unknown") summary.cas.unknown += 1;
+  else if (result.status === "not-applicable") summary.cas.notApplicable += 1;
 }
 
 function summaryText(summary: InitializationSummary): string {
   const nonMainPart = summary.ccf.nonMain ? ` / 非主会 ${summary.ccf.nonMain}` : "";
+  const ambiguousPart = summary.cas.ambiguous ? ` / 待确认 ${summary.cas.ambiguous}` : "";
   return (
     "CCF 匹配 " +
     summary.ccf.matched +
@@ -442,6 +458,7 @@ function summaryText(summary: InitializationSummary): string {
     summary.ccf.unknown +
     "；CAS 匹配 " +
     summary.cas.matched +
+    ambiguousPart +
     " / None " +
     summary.cas.none +
     " / Unknown " +
@@ -582,11 +599,22 @@ async function runInitialization(
     let stage = outcome === "completed" ? "已完成" : "已取消";
     let detail = "";
     if (outcome === "completed" && overallTotal === 0) {
-      stage = "已完成（无需更新）";
-      detail =
-        config.mode === "pending-only"
-          ? `已检查 ${scopeLabel} 共 ${checkedCount} 篇文献，没有待确认结果需要刷新。`
-          : `已检查 ${scopeLabel} 共 ${checkedCount} 篇文献，已有有效结果，无需重复处理。`;
+      if (checkedCount === 0) {
+        stage = "无可处理条目";
+        detail = `${scopeLabel} 中没有普通顶层文献。`;
+      } else if (manualSkippedCount > 0 && config.mode === "force-auto") {
+        stage = "全部为手动或忽略";
+        detail = `已检查 ${scopeLabel} 共 ${checkedCount} 篇文献，全部为手动设置或忽略（保留 ${manualSkippedCount} 项），无需重算。`;
+      } else if (manualSkippedCount > 0) {
+        stage = "已完成（无需更新）";
+        detail = `已检查 ${scopeLabel} 共 ${checkedCount} 篇文献，均已有有效结果（含手动设置或忽略 ${manualSkippedCount} 项），无需更新。`;
+      } else {
+        stage = "已完成（无需更新）";
+        detail =
+          config.mode === "pending-only"
+            ? `已检查 ${scopeLabel} 共 ${checkedCount} 篇文献，没有待确认结果需要刷新。`
+            : `已检查 ${scopeLabel} 共 ${checkedCount} 篇文献，已有有效结果，无需重复处理。`;
+      }
     } else if (outcome === "completed") {
       const preservedNote =
         manualSkippedCount > 0 ? `，保留手动设置 ${manualSkippedCount} 项` : "";

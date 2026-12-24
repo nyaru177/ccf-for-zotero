@@ -3,6 +3,7 @@ import { getCASCatalogStatusText, getCASCatalogVersion } from "./casCatalog";
 import { clearAutoCASStates, getCASCacheStatistics } from "./casStorage";
 import { getCatalogVersion, getVenueCount } from "./matcher";
 import { clearAutoItemStates, getCCFCacheStatistics } from "./storage";
+import { subscribeCacheChanges } from "./cacheEvents";
 import {
   CustomTrackPolicies,
   CustomTrackPolicy,
@@ -192,3 +193,5 @@ export function getCatalogInfo() {
     cas: { version: getCASCatalogVersion(), statusText: getCASCatalogStatusText() },
   };
 }
+
+export { subscribeCacheChanges };

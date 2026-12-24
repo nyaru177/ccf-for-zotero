@@ -176,6 +176,20 @@ describe("CCF/CAS initialization planning", () => {
   it("does not treat CAS N/A as a pending result", () => {
     assert.equal(shouldProcessStoredState({ source: "auto", status: "not-applicable" }, "pending-only"), false);
     assert.equal(shouldProcessStoredState({ source: "auto", status: "not-listed" }, "pending-only"), true);
+    assert.equal(
+      shouldProcessStoredState(
+        { source: "auto", status: "none", trackType: "findings", parentAbbr: "ACL" },
+        "pending-only",
+      ),
+      false,
+    );
+    assert.equal(
+      shouldProcessStoredState(
+        { source: "auto", status: "none", trackType: "workshop", conflictReason: "parent-conflict" },
+        "pending-only",
+      ),
+      true,
+    );
   });
 
   it("uses the private initialization preference and tolerates invalid data", () => {

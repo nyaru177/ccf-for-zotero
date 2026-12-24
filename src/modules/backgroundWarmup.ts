@@ -221,11 +221,13 @@ async function runWarmup(win: Window, job: BackgroundWarmupJob) {
   job.progressWindow = createProgressWindow(win, total);
   let done = 0;
   let changedItems: Zotero.Item[] = [];
+  const allCompletedItems = new Set<Zotero.Item>();
 
   const onItemDone = async (item: Zotero.Item) => {
     done += 1;
     job.done = done;
     changedItems.push(item);
+    allCompletedItems.add(item);
     if (getActiveViewIdentity() !== job.viewIdentity) {
       job.viewChanged = true;
       job.cancelRequested = true;
@@ -269,7 +271,10 @@ async function runWarmup(win: Window, job: BackgroundWarmupJob) {
   }
 
   if (isAttachedJob(job)) {
-    if (!job.cancelRequested && changedItems.length > 0) {
+    // Always repaint every completed item after both refresh calls have flushed trailing batches.
+    if (!job.cancelRequested && allCompletedItems.size > 0) {
+      refreshWarmupView([...allCompletedItems]);
+    } else if (changedItems.length > 0) {
       refreshWarmupView(changedItems);
     }
     closeProgress(job, done, total);

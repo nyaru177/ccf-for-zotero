@@ -37,7 +37,7 @@ import {
 } from "./manualSelector";
 import { openPreferencesPane } from "./preferences";
 import { filterItemsByDisplayStatus, refreshItemsRank } from "./rankService";
-import { ignoreItems, saveManualMatches } from "./storage";
+import { getStoredState, ignoreItems, saveManualMatches } from "./storage";
 import { CCFKind, CCFRank, CCFVenue } from "./types";
 import { resolveVenueCandidates } from "./venueResolver";
 import { getWindowZoteroPane, softRefreshItemsView } from "./viewRefresh";
@@ -201,23 +201,44 @@ export async function stopMenuRefresh(): Promise<void> {
 function formatRefreshSummary(
   ranking: Ranking,
   result: {
-    entries: Array<{ result: { status: string } }>;
+    entries: Array<{
+      result: { status: string; trackType?: string; conflictReason?: string };
+    }>;
     processed: number;
   },
 ) {
-  const counts = new Map<string, number>();
+  let matched = 0;
+  let plainNone = 0;
+  let nonMain = 0;
+  let ambiguous = 0;
+  let preprint = 0;
+  let notApplicable = 0;
+  let dataMissing = 0;
+  let unknown = 0;
   for (const { result: entry } of result.entries) {
-    counts.set(entry.status, (counts.get(entry.status) || 0) + 1);
+    if (entry.status === "matched") matched += 1;
+    else if (entry.status === "none") {
+      if (entry.trackType && entry.trackType !== "main") nonMain += 1;
+      else plainNone += 1;
+    } else if (entry.status === "not-listed") {
+      if (entry.conflictReason === "ambiguous") ambiguous += 1;
+      else plainNone += 1;
+    } else if (entry.status === "preprint") preprint += 1;
+    else if (entry.status === "not-applicable") notApplicable += 1;
+    else if (entry.status === "data-missing") dataMissing += 1;
+    else if (entry.status === "unknown") unknown += 1;
   }
   const skipped = result.processed - result.entries.length;
-  const details = [`匹配 ${counts.get("matched") || 0}`];
+  const details = [`匹配 ${matched}`];
   if (ranking === "CCF") {
-    details.push(`None ${counts.get("none") || 0}`, `Preprint ${counts.get("preprint") || 0}`);
+    if (nonMain) details.push(`非主会 ${nonMain}`);
+    details.push(`None ${plainNone}`, `Preprint ${preprint}`);
   } else {
-    details.push(`None ${counts.get("not-listed") || 0}`, `N/A ${counts.get("not-applicable") || 0}`);
-    if (counts.has("data-missing")) details.push(`数据未内置 ${counts.get("data-missing")}`);
+    if (ambiguous) details.push(`待确认 ${ambiguous}`);
+    details.push(`None ${plainNone}`, `N/A ${notApplicable}`);
+    if (dataMissing) details.push(`数据未内置 ${dataMissing}`);
   }
-  details.push(`Unknown ${counts.get("unknown") || 0}`);
+  details.push(`Unknown ${unknown}`);
   if (skipped) details.push(`跳过手动设置或忽略 ${skipped} 条`);
   return `${ranking} 更新 ${result.entries.length} 条（${details.join("，")}）`;
 }
@@ -291,7 +312,20 @@ async function refreshSelected(win: Window, options: RefreshOptions) {
           : await filterCASItemsByDisplayStatus(items, ["unknown", "not-listed"], filterOptions);
         if (filtered.cancelled) break;
         stage += 1;
-        toRefresh = filtered.items;
+        toRefresh =
+          ranking === "CCF"
+            ? filtered.items.filter((item) => {
+                const state = getStoredState(item, { validateInputFingerprint: false });
+                if (!state || state.status !== "none") return true;
+                const resolvedNonMain =
+                  state.trackType &&
+                  state.trackType !== "main" &&
+                  state.trackType !== "unknown" &&
+                  Boolean(state.parentAbbr) &&
+                  !state.conflictReason;
+                return !resolvedNonMain;
+              })
+            : filtered.items;
       }
 
       if (toRefresh.length) {

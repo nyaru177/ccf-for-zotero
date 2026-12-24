@@ -437,4 +437,46 @@ describe("CCF/CAS initialization preference pane", () => {
     }
     assert.match(markup, /列表表头右键勾选/);
   });
+
+  it("refreshes cache stats via cache subscription and shows clear empty/all-manual completion labels", async () => {
+    let listener: (() => void) | undefined;
+    const pane = makePane();
+    pane.api.subscribeCacheChanges = (cb) => {
+      listener = cb;
+      return () => { listener = undefined; };
+    };
+    pane.cleanup();
+    // Re-attach with subscribeCacheChanges wired
+    const win = Object.assign(new EventTarget(), {
+      setInterval: () => 1,
+      clearInterval: () => {},
+      setTimeout: (fn: () => void) => { fn(); return 2; },
+      clearTimeout: () => {},
+    });
+    const cleanup = attachInitializationPreferences(
+      win as unknown as Window,
+      pane.root as unknown as Element,
+      pane.api,
+    );
+    const statsAfterAttach = pane.calls.stats;
+    assert.ok(listener);
+    listener!();
+    assert.equal(pane.calls.stats, statsAfterAttach + 1);
+
+    pane.state.progress.status = "completed";
+    pane.state.progress.overallTotal = 0;
+    pane.state.progress.checkedCount = 0;
+    pane.state.progress.stage = "无可处理条目";
+    pane.root.dispatchEvent(new Event("showing"));
+    assert.equal(pane.control("ccf-init-overall-value").textContent, "0 篇文献");
+
+    pane.state.progress.checkedCount = 47;
+    pane.state.progress.manualSkippedCount = 47;
+    pane.state.progress.stage = "全部为手动或忽略";
+    pane.root.dispatchEvent(new Event("showing"));
+    assert.equal(pane.control("ccf-init-overall-value").textContent, "已检查 47 篇 · 保留手动 47 项");
+
+    cleanup();
+    assert.equal(listener, undefined);
+  });
 });

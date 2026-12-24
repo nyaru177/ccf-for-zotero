@@ -43,11 +43,16 @@ function addCandidate(
   candidates.push({ value: trimmed, field, kindHint, context });
 }
 
+const NON_MAIN_CONFERENCE_PATTERN =
+  "(?:cvpr|iccv|eccv|wacv|aaai|icml|neurips|nips|acl|emnlp|naacl|eacl|coling)";
+
 function hasWorkshopMarker(value: string): boolean {
   return (
-    /\bworkshops?\b/i.test(value) ||
-    /\b(?:cvpr|iccv|eccv|wacv)\d{0,4}w\b/i.test(value) ||
-    /\b(?:findings|companion|extended abstracts?|adjunct)\b/i.test(value)
+    /(?:^|[^A-Za-z0-9])(?:workshops?|findings|companion|extended\s+abstracts?|adjunct)(?=$|[^A-Za-z0-9])/i.test(value) ||
+    new RegExp(
+      `(?:^|[^A-Za-z0-9])(?:${NON_MAIN_CONFERENCE_PATTERN}(?:[-_]?\\d{4})?[-_]?w\\d*|${NON_MAIN_CONFERENCE_PATTERN}w[-_]?\\d{4})(?=$|[^A-Za-z0-9])`,
+      "i",
+    ).test(value)
   );
 }
 
@@ -266,19 +271,34 @@ function addIdentifierHints(candidates: VenueCandidate[], item: Zotero.Item) {
     addCandidate(candidates, hint, "identifier:acl-anthology", "conference");
   }
 
+  const cvprWorkshopPattern =
+    /(?:^|[^a-z0-9])(?:cvpr\d{4}w\d*|cvprw\d*|cvpr[-_](?:\d{4}[-_])?w\d*)(?=$|[^a-z0-9])/i;
+  const iccvWorkshopPattern =
+    /(?:^|[^a-z0-9])(?:iccv\d{4}w\d*|iccvw\d*|iccv[-_](?:\d{4}[-_])?w\d*)(?=$|[^a-z0-9])/i;
+  const eccvWorkshopPattern =
+    /(?:^|[^a-z0-9])(?:eccv\d{4}w\d*|eccvw\d*|eccv[-_](?:\d{4}[-_])?w\d*)(?=$|[^a-z0-9])/i;
+  const wacvWorkshopPattern =
+    /(?:^|[^a-z0-9])(?:wacv\d{4}w\d*|wacvw\d*|wacv[-_](?:\d{4}[-_])?w\d*)(?=$|[^a-z0-9])/i;
+
   const hasCVPRWorkshopSignal =
-    /\b(?:cvpr\d{4}w\b|_cvprw_\d{4}_paper|10\.1109\/cvprw\d*)/i.test(normalizedIdentifierText) ||
+    cvprWorkshopPattern.test(normalizedIdentifierText) ||
     hasWorkshopMarker(venueContext);
-  if (/\b(?:cvpr\d{4}w\b|_cvprw_\d{4}_paper|10\.1109\/cvprw\d*)/i.test(normalizedIdentifierText)) {
+  if (cvprWorkshopPattern.test(normalizedIdentifierText)) {
     addCandidate(candidates, "CVPR Workshops", "identifier", "conference");
   } else if (
     !hasCVPRWorkshopSignal &&
-    /cvpr\d{4}\/html|_cvpr_\d{4}_paper/.test(normalizedIdentifierText)
+    /(?:^|[^a-z0-9])(?:cvpr\d{4}\/html|_cvpr_\d{4}_paper)(?=$|[^a-z0-9])/i.test(normalizedIdentifierText)
   ) {
     addCandidate(candidates, "CVPR", "identifier", "conference", venueContext);
   }
-  if (/\b(?:iccv\d{4}w\b|_iccvw_\d{4}_paper|10\.1109\/iccvw\d*)/i.test(normalizedIdentifierText)) {
+  if (iccvWorkshopPattern.test(normalizedIdentifierText)) {
     addCandidate(candidates, "ICCV Workshops", "identifier", "conference");
+  }
+  if (eccvWorkshopPattern.test(normalizedIdentifierText)) {
+    addCandidate(candidates, "ECCV Workshops", "identifier", "conference");
+  }
+  if (wacvWorkshopPattern.test(normalizedIdentifierText)) {
+    addCandidate(candidates, "WACV Workshops", "identifier", "conference");
   }
 
   for (const prefix of extractDoiVenuePrefix(identifierText)) {
@@ -360,7 +380,7 @@ export function resolveVenueCandidates(item: Zotero.Item): VenueResolution {
   }
 
   if (
-    ["conferencePaper", "journalArticle", "preprint", "bookSection"].includes(itemType) &&
+    ["conferencePaper", "bookSection"].includes(itemType) &&
     !candidates.some(isFormalVenueCandidate)
   ) {
     const suffix = getField(item, "title").match(/\(([A-Za-z][A-Za-z0-9+/-]{1,})\)$/);

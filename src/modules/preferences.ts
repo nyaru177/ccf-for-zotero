@@ -21,6 +21,7 @@ import type {
   getCacheStatistics,
   getCatalogInfo,
   getPluginSettings,
+  subscribeCacheChanges,
   updatePluginSettings,
 } from "./pluginPrefs";
 
@@ -67,6 +68,7 @@ export interface InitializationPreferencesAPI {
   getCacheStatistics: typeof getCacheStatistics;
   clearAutoCaches: typeof clearAutoCaches;
   getCatalogInfo: typeof getCatalogInfo;
+  subscribeCacheChanges?: typeof subscribeCacheChanges;
   openPreferences: () => Window | null;
 }
 
@@ -312,6 +314,7 @@ function formatSummary(progress: InitializationProgress): string {
   const ccf = progress.summary.ccf;
   const cas = progress.summary.cas;
   const nonMain = ccf.nonMain ? `，非主会 ${ccf.nonMain}` : "";
+  const casAmbiguous = cas.ambiguous ? `，待确认 ${cas.ambiguous}` : "";
   return (
     "CCF：匹配 " +
     ccf.matched +
@@ -324,6 +327,7 @@ function formatSummary(progress: InitializationProgress): string {
     ccf.unknown +
     "；CAS：匹配 " +
     cas.matched +
+    casAmbiguous +
     "，None " +
     cas.none +
     "，Unknown " +
@@ -386,9 +390,16 @@ function renderProgress(
     progress.status,
   );
   const completedZeroLabel =
-    progress.checkedCount && progress.checkedCount > 0
-      ? `已检查 ${progress.checkedCount} 篇 · 无需更新`
-      : "0/0 (100%)";
+    progress.checkedCount === 0 && progress.stage === "无可处理条目"
+      ? "0 篇文献"
+      : progress.manualSkippedCount &&
+          progress.manualSkippedCount > 0 &&
+          progress.checkedCount &&
+          progress.checkedCount > 0
+        ? `已检查 ${progress.checkedCount} 篇 · 保留手动 ${progress.manualSkippedCount} 项`
+        : progress.checkedCount && progress.checkedCount > 0
+          ? `已检查 ${progress.checkedCount} 篇 · 无需更新`
+          : "0/0 (100%)";
   const zeroTotalLabels = {
     idle: "空闲",
     running: "准备中",
@@ -408,6 +419,7 @@ function renderProgress(
   setText(root, "ccf-init-stage", progress.stage || "等待开始");
   setText(root, "ccf-init-status", formatStatus(progress));
   setText(root, "ccf-init-detail", progress.detail || "");
+  setAttribute(getControl(root, "ccf-init-detail"), "title", progress.detail || null);
   const idle = progress.status === "idle";
   setText(root, "ccf-init-summary", idle ? "" : formatSummary(progress));
   setAttribute(getControl(root, "ccf-init-progress-section"), "data-status", progress.status);
@@ -485,6 +497,7 @@ export function attachInitializationPreferences(
   const listeners: Array<() => void> = [];
   let timer: number | undefined;
   let tickInterval: number | undefined;
+  let cacheRefreshTimer: number | undefined;
   let lastStatus: InitializationProgress["status"] = "idle";
   let cleaned = false;
   let opened = false;
@@ -493,6 +506,12 @@ export function attachInitializationPreferences(
     if (!target) return;
     target.addEventListener(event, handler);
     listeners.push(() => target.removeEventListener(event, handler));
+  };
+  const stopCacheRefreshTimer = () => {
+    if (cacheRefreshTimer !== undefined) {
+      prefWindow.clearTimeout?.(cacheRefreshTimer);
+      cacheRefreshTimer = undefined;
+    }
   };
   const stopPolling = () => {
     if (timer !== undefined) prefWindow.clearInterval(timer);
@@ -506,6 +525,20 @@ export function attachInitializationPreferences(
       setText(root, "ccf-cache-action-status", formatError(error));
     }
   };
+  const scheduleCacheRefresh = () => {
+    if (cleaned || isHidden() || cacheRefreshTimer !== undefined) return;
+    if (typeof prefWindow.setTimeout === "function") {
+      cacheRefreshTimer = prefWindow.setTimeout(() => {
+        cacheRefreshTimer = undefined;
+        if (!cleaned && !isHidden()) refreshCacheInfo();
+      }, 200);
+    } else {
+      refreshCacheInfo();
+    }
+  };
+  if (typeof api.subscribeCacheChanges === "function") {
+    listeners.push(api.subscribeCacheChanges(scheduleCacheRefresh));
+  }
   const sync = () => {
     if (cleaned || isHidden()) {
       stopPolling();
@@ -641,6 +674,7 @@ export function attachInitializationPreferences(
     if (cleaned) return;
     cleaned = true;
     stopPolling();
+    stopCacheRefreshTimer();
     observer?.disconnect();
     for (const remove of listeners) remove();
     if (cleanupByWindow.get(prefWindow) === cleanup) cleanupByWindow.delete(prefWindow);
